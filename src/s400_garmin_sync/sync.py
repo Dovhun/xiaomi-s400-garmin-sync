@@ -1,0 +1,211 @@
+"""Multi-user synchronization orchestrator with per-profile error isolation."""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
+from typing import Protocol
+
+from s400_garmin_sync.config import AppConfig
+from s400_garmin_sync.fit_encoder import encode_weight_scale_fit
+from s400_garmin_sync.garmin_client import GarminClient, GarminClientError
+from s400_garmin_sync.models import (
+    ProfileSyncResult,
+    ScaleMeasurement,
+    SyncSummary,
+    UserProfile,
+)
+from s400_garmin_sync.router import route_measurements
+from s400_garmin_sync.xiaomi_client import XiaomiCloudClient, XiaomiFetchResult
+
+logger = logging.getLogger(__name__)
+
+DEDUP_TOLERANCE_SECONDS = 60
+
+
+class XiaomiFetcher(Protocol):
+    """Protocol for fetching measurements from Xiaomi Home Cloud."""
+
+    def fetch_data(
+        self,
+        *,
+        lookback_days: int | None = None,
+        now_utc: datetime | None = None,
+        include_account_list: bool = True,
+    ) -> XiaomiFetchResult: ...
+
+
+class GarminUploader(Protocol):
+    """Protocol for interacting with one isolated Garmin Connect account."""
+
+    def get_existing_weight_timestamps(
+        self,
+        days: int,
+        *,
+        now_utc: datetime | None = None,
+    ) -> list[datetime]: ...
+
+    def upload_fit(self, fit_bytes: bytes) -> bool: ...
+
+
+GarminClientFactory = Callable[[str, UserProfile], GarminUploader]
+
+
+def is_duplicate_timestamp(
+    target_utc: datetime,
+    existing_timestamps: Sequence[datetime],
+    *,
+    tolerance_seconds: int = DEDUP_TOLERANCE_SECONDS,
+) -> bool:
+    """Return True if any existing timestamp is within +/- tolerance_seconds."""
+    target_epoch = target_utc.timestamp()
+    return any(
+        abs(target_epoch - existing.timestamp()) <= tolerance_seconds
+        for existing in existing_timestamps
+    )
+
+
+def _default_garmin_factory(tokens_dump: str, profile: UserProfile) -> GarminUploader:
+    return GarminClient(tokens_dump, alias=profile.alias)
+
+
+def _sync_single_profile(
+    profile: UserProfile,
+    measurements: Sequence[ScaleMeasurement],
+    *,
+    days: int,
+    dry_run: bool,
+    env: Mapping[str, str],
+    garmin_client_factory: GarminClientFactory,
+    tolerance_seconds: int,
+    now_utc: datetime | None,
+) -> ProfileSyncResult:
+    matched_count = len(measurements)
+    if matched_count == 0:
+        logger.info(
+            "Profile %r: no measurements matched in the last %d day(s)", profile.alias, days
+        )
+        return ProfileSyncResult(alias=profile.alias, matched=0)
+
+    tokens_dump = env.get(profile.garmin_tokens_env, "").strip()
+    if not tokens_dump:
+        raise GarminClientError(
+            f"Missing Garmin tokens environment variable {profile.garmin_tokens_env!r} "
+            f"for profile {profile.alias!r}"
+        )
+
+    garmin_client = garmin_client_factory(tokens_dump, profile)
+    existing_timestamps = list(garmin_client.get_existing_weight_timestamps(days, now_utc=now_utc))
+
+    uploaded = 0
+    skipped_duplicate = 0
+    skipped_dry_run = 0
+
+    for measurement in measurements:
+        if is_duplicate_timestamp(
+            measurement.timestamp_utc,
+            existing_timestamps,
+            tolerance_seconds=tolerance_seconds,
+        ):
+            skipped_duplicate += 1
+            logger.info(
+                "Profile %r: skipping duplicate measurement at %s (%.2f kg)",
+                profile.alias,
+                measurement.timestamp_utc.isoformat(),
+                measurement.weight_kg,
+            )
+            continue
+
+        fit_bytes = encode_weight_scale_fit(measurement)
+
+        if dry_run:
+            skipped_dry_run += 1
+            existing_timestamps.append(measurement.timestamp_utc)
+            logger.info(
+                "Profile %r [DRY-RUN]: would upload measurement at %s (%.2f kg, %d FIT bytes)",
+                profile.alias,
+                measurement.timestamp_utc.isoformat(),
+                measurement.weight_kg,
+                len(fit_bytes),
+            )
+            continue
+
+        was_uploaded = garmin_client.upload_fit(fit_bytes)
+        existing_timestamps.append(measurement.timestamp_utc)
+        if was_uploaded:
+            uploaded += 1
+            logger.info(
+                "Profile %r: uploaded measurement at %s (%.2f kg)",
+                profile.alias,
+                measurement.timestamp_utc.isoformat(),
+                measurement.weight_kg,
+            )
+        else:
+            skipped_duplicate += 1
+
+    return ProfileSyncResult(
+        alias=profile.alias,
+        matched=matched_count,
+        uploaded=uploaded,
+        skipped_duplicate=skipped_duplicate,
+        skipped_dry_run=skipped_dry_run,
+    )
+
+
+def run_sync(
+    config: AppConfig,
+    *,
+    dry_run: bool = False,
+    days: int | None = None,
+    env: Mapping[str, str] | None = None,
+    xiaomi_client: XiaomiFetcher | None = None,
+    garmin_client_factory: GarminClientFactory = _default_garmin_factory,
+    tolerance_seconds: int = DEDUP_TOLERANCE_SECONDS,
+    now_utc: datetime | None = None,
+) -> SyncSummary:
+    """Execute one full Xiaomi Cloud -> multi-account Garmin Connect sync cycle."""
+    effective_days = days if days is not None else config.xiaomi.lookback_days
+    effective_env = env if env is not None else os.environ
+
+    fetcher = xiaomi_client if xiaomi_client is not None else XiaomiCloudClient(config.xiaomi)
+    fetch_result = fetcher.fetch_data(
+        lookback_days=effective_days,
+        now_utc=now_utc,
+        include_account_list=False,
+    )
+
+    routing = route_measurements(fetch_result.measurements, config.profiles)
+    routed_total = sum(len(items) for items in routing.by_profile.values())
+
+    profile_results: list[ProfileSyncResult] = []
+    for profile in config.profiles:
+        assigned = routing.by_profile.get(profile.alias, ())
+        try:
+            result = _sync_single_profile(
+                profile,
+                assigned,
+                days=effective_days,
+                dry_run=dry_run,
+                env=effective_env,
+                garmin_client_factory=garmin_client_factory,
+                tolerance_seconds=tolerance_seconds,
+                now_utc=now_utc,
+            )
+        except Exception as exc:
+            logger.exception("Profile %r sync failed", profile.alias)
+            result = ProfileSyncResult(
+                alias=profile.alias,
+                matched=len(assigned),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        profile_results.append(result)
+
+    return SyncSummary(
+        total_fetched=len(fetch_result.measurements),
+        routed_total=routed_total,
+        unmatched_count=len(routing.unmatched),
+        ambiguous_count=len(routing.ambiguous),
+        results=tuple(profile_results),
+    )

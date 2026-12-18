@@ -1,0 +1,138 @@
+"""Security tests: secret redaction in logs/tracebacks, CI masking, HTTP logger silencing."""
+
+from __future__ import annotations
+
+import io
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from s400_garmin_sync.security import (
+    NOISY_HTTP_LOGGERS,
+    REDACTED,
+    SecretMaskingFilter,
+    configure_logging,
+    mask_in_ci,
+    register_garth_client_secrets,
+)
+
+
+def test_secret_masking_filter_redacts_both_users_xiaomi_and_tracebacks() -> None:
+    xiaomi_pass = "SYNTH_XIAOMI_PASS_TOKEN_ABC123"
+    xiaomi_service = "SYNTH_SERVICE_TOKEN_XYZ789"
+    xiaomi_ssec = "SYNTH_SSECURITY_KEY_QWERTY"
+    garmin_user1 = "SYNTH_GARMIN_DUMP_USER1_SECRET"
+    garmin_user2 = "SYNTH_GARMIN_DUMP_USER2_SECRET"
+    oauth1_tok = "SYNTH_OAUTH1_TOKEN_INNER"
+    oauth1_sec = "SYNTH_OAUTH1_SECRET_INNER"
+    oauth2_acc = "SYNTH_OAUTH2_ACCESS_INNER"
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+
+    mask_filter = SecretMaskingFilter(initial_secrets=[xiaomi_pass, garmin_user1, garmin_user2])
+    mask_filter.register_secrets([xiaomi_service, xiaomi_ssec], emit_ci_mask=False)
+
+    fake_garth_client = SimpleNamespace(
+        oauth1_token=SimpleNamespace(
+            oauth_token=oauth1_tok,
+            oauth_token_secret=oauth1_sec,
+            mfa_token=None,
+        ),
+        oauth2_token=SimpleNamespace(
+            access_token=oauth2_acc,
+            refresh_token=None,
+        ),
+    )
+    register_garth_client_secrets(fake_garth_client, masking_filter=mask_filter)
+    handler.addFilter(mask_filter)
+
+    test_logger = logging.getLogger("s400_garmin_sync.test_security_isolated")
+    test_logger.propagate = False
+    test_logger.setLevel(logging.DEBUG)
+    test_logger.handlers.clear()
+    test_logger.addHandler(handler)
+
+    test_logger.info(
+        "Tokens: %s %s %s %s %s %s %s %s",
+        xiaomi_pass,
+        xiaomi_service,
+        xiaomi_ssec,
+        garmin_user1,
+        garmin_user2,
+        oauth1_tok,
+        oauth1_sec,
+        oauth2_acc,
+    )
+    test_logger.warning(
+        "Headers: Authorization: Bearer SECRET_BEARER_TOKEN_123\n"
+        "Cookie: userId=1; passToken=RAW_PASS_VAL; serviceToken=RAW_SVC_VAL"
+    )
+
+    try:
+        raise RuntimeError(
+            f"Upstream failure with user1={garmin_user1}, user2={garmin_user2}, "
+            f"passToken={xiaomi_pass}, oauth_token={oauth1_tok}, access_token={oauth2_acc}"
+        )
+    except RuntimeError:
+        test_logger.exception("Sync crashed with sensitive context")
+
+    output = stream.getvalue()
+
+    for secret in (
+        xiaomi_pass,
+        xiaomi_service,
+        xiaomi_ssec,
+        garmin_user1,
+        garmin_user2,
+        oauth1_tok,
+        oauth1_sec,
+        oauth2_acc,
+        "SECRET_BEARER_TOKEN_123",
+        "RAW_PASS_VAL",
+        "RAW_SVC_VAL",
+    ):
+        assert secret not in output
+
+    assert REDACTED in output
+    assert "RuntimeError" in output
+
+
+def test_mask_in_ci_handles_single_line_multiline_and_non_ci(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Outside GitHub Actions -> emits nothing
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    buf = io.StringIO()
+    assert mask_in_ci("SINGLE_LINE_TOKEN", stream=buf) is False
+    assert buf.getvalue() == ""
+
+    # Inside GitHub Actions
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+
+    # Single-line non-empty -> masked
+    buf_ok = io.StringIO()
+    assert mask_in_ci("SINGLE_LINE_TOKEN", stream=buf_ok) is True
+    assert buf_ok.getvalue() == "::add-mask::SINGLE_LINE_TOKEN\n"
+
+    # Multiline (e.g., formatted PROFILES_JSON) -> skipped safely, nothing leaked
+    buf_multi = io.StringIO()
+    assert mask_in_ci('[\n  {"alias": "person_1"}\n]', stream=buf_multi) is False
+    assert buf_multi.getvalue() == ""
+
+    # Empty / whitespace -> skipped
+    buf_empty = io.StringIO()
+    assert mask_in_ci("   ", stream=buf_empty) is False
+    assert buf_empty.getvalue() == ""
+
+
+def test_configure_logging_suppresses_noisy_http_loggers() -> None:
+    for lib in NOISY_HTTP_LOGGERS:
+        logging.getLogger(lib).setLevel(logging.DEBUG)
+
+    configure_logging(level=logging.DEBUG)
+
+    for lib in NOISY_HTTP_LOGGERS:
+        assert logging.getLogger(lib).level >= logging.WARNING

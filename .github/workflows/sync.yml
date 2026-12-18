@@ -1,0 +1,63 @@
+name: Sync Xiaomi S400 to Garmin Connect
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run full sync without uploading .fit files to Garmin"
+        type: boolean
+        default: false
+      days:
+        description: "Lookback window in days"
+        type: string
+        default: "7"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s400-garmin-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned runtime dependencies
+        run: |
+          python -m pip install --upgrade pip==26.3.1
+          python -m pip install .
+
+      - name: Run S400 to Garmin sync
+        env:
+          XIAOMI_USER_ID: ${{ secrets.XIAOMI_USER_ID }}
+          XIAOMI_PASS_TOKEN: ${{ secrets.XIAOMI_PASS_TOKEN }}
+          PROFILES_JSON: ${{ secrets.PROFILES_JSON }}
+          GARMIN_TOKENS_USER1: ${{ secrets.GARMIN_TOKENS_USER1 }}
+          GARMIN_TOKENS_USER2: ${{ secrets.GARMIN_TOKENS_USER2 }}
+          XIAOMI_REGION: ${{ vars.XIAOMI_REGION || 'de' }}
+          LOOKBACK_DAYS: ${{ vars.LOOKBACK_DAYS || '7' }}
+          MUSCLE_MASS_FIELD: ${{ vars.MUSCLE_MASS_FIELD || 'smm' }}
+          INPUT_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          INPUT_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.days || '' }}
+        run: |
+          args=("sync")
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then
+            args+=("--dry-run")
+          fi
+          if [ -n "${INPUT_DAYS}" ]; then
+            args+=("--days" "${INPUT_DAYS}")
+          fi
+          s400-garmin-sync "${args[@]}"

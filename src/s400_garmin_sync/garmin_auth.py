@@ -229,6 +229,7 @@ def get_oauth1_token_from_ticket(
     ticket: str,
     *,
     domain: str = DEFAULT_GARMIN_DOMAIN,
+    login_url: str = GARMIN_SSO_EMBED_URL,
     session: requests.Session | None = None,
     timeout: int | float | tuple[float, float] = 30,
 ) -> dict[str, Any]:
@@ -237,6 +238,7 @@ def get_oauth1_token_from_ticket(
     if not clean_ticket:
         raise GarminAuthError("Garmin SSO ticket must not be empty")
     clean_domain = domain.strip() or DEFAULT_GARMIN_DOMAIN
+    clean_login_url = login_url.strip() or GARMIN_SSO_EMBED_URL
 
     http = session if session is not None else requests.Session()
     consumer_key, consumer_secret = get_oauth_consumer(session=http, timeout=timeout)
@@ -244,7 +246,7 @@ def get_oauth1_token_from_ticket(
     url = f"https://connectapi.{clean_domain}/oauth-service/oauth/preauthorized"
     params = {
         "ticket": clean_ticket,
-        "login-url": GARMIN_SSO_EMBED_URL,
+        "login-url": clean_login_url,
         "accepts-mfa-tokens": "true",
     }
     headers = {"User-Agent": GARMIN_USER_AGENT}
@@ -306,13 +308,20 @@ def complete_ticket_exchange(
     ticket: str,
     *,
     domain: str = DEFAULT_GARMIN_DOMAIN,
+    login_url: str = GARMIN_SSO_EMBED_URL,
     session: requests.Session | None = None,
     timeout: int | float | tuple[float, float] = 30,
     time_fn: Callable[[], float] = time.time,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run full browser ticket -> OAuth1 -> OAuth2 exchange."""
     http = session if session is not None else requests.Session()
-    oauth1 = get_oauth1_token_from_ticket(ticket, domain=domain, session=http, timeout=timeout)
+    oauth1 = get_oauth1_token_from_ticket(
+        ticket,
+        domain=domain,
+        login_url=login_url,
+        session=http,
+        timeout=timeout,
+    )
     oauth2 = exchange_oauth1_for_oauth2(oauth1, session=http, timeout=timeout, time_fn=time_fn)
     return oauth1, oauth2
 

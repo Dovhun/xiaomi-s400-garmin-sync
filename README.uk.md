@@ -28,7 +28,7 @@
 
 ### 1. Локальне встановлення у `.venv`
 
-Склонуйте ваш **приватний** репозиторій, створений із цього шаблону, та налаштуйте Python 3.12+.
+Склонуйте ваш **приватний** репозиторій, створений із цього шаблону, та налаштуйте Python 3.11+ (працює також на Raspberry Pi Zero W `armv6l`).
 
 **Windows (PowerShell):**
 
@@ -58,14 +58,16 @@ pip install -e ".[dev]"
 
 ```env
 XIAOMI_USER_ID=1000000000
-XIAOMI_PASS_TOKEN=your_xiaomi_pass_token
+XIAOMI_PASS_TOKEN='your_xiaomi_pass_token'
 XIAOMI_REGION=de
 LOOKBACK_DAYS=7
 MUSCLE_MASS_FIELD=smm
 PROFILES_FILE=profiles.json
+# Опціонально для Raspberry Pi / локального сервера:
+# GARMIN_TOKEN_CACHE_DIR=~/.cache/s400-garmin-sync
 ```
 
-> Отримати `XIAOMI_USER_ID` і `XIAOMI_PASS_TOKEN` можна локально за допомогою утиліт витягування токенів Xiaomi Cloud (наприклад, *Xiaomi Cloud Tokens Extractor*). Ніколи не комітьте `.env`, `profiles.json`, рядки токенів чи дампи JSON у репозиторій.
+> Отримати `XIAOMI_USER_ID` і `XIAOMI_PASS_TOKEN` можна локально за допомогою утиліт витягування токенів Xiaomi Cloud (наприклад, *Xiaomi Cloud Tokens Extractor*). Обов'язково огортайте значення токенів (`XIAOMI_PASS_TOKEN`, `GARMIN_TOKENS_*`) в **одинарні лапки** `'...'`, щоб спецсимволи Base64 (`+`, `/`, `=`, `$`, `#`) не ламали парсинг `python-dotenv`. На Linux / Raspberry Pi редагуйте `.env` командою `nano -w .env`, щоб редактор не розривав довгі рядки переносом. Ніколи не комітьте `.env`, `profiles.json`, рядки токенів чи дампи JSON у репозиторій.
 
 ---
 
@@ -136,7 +138,7 @@ Garmin SSO часто блокує прямий вхід із CLI через Clo
    ```bash
    s400-garmin-sync auth-garmin --ticket
    ```
-   Вставте повний URL або сам квиток `ST-...`. Серіалізований рядок токенів Garmin (100% сумісний із форматом `[oauth1, oauth2]` у base64-JSON) скопіюється в буфер обміну (або виведеться в консоль із прапорцем `--stdout`). Вставте його у `GARMIN_TOKENS_USER1` у `.env` і очистіть буфер обміну.
+   Вставте **повний URL редіректу** з `?ticket=ST-...` (не лише голий `ST-...` — CLI автоматично витягує `login-url` із URL, щоб він точно збігався з параметром `service`; для голого `ST-...` використовується `https://sso.garmin.com/sso/embed`, що може повернути `401 Unauthorized`). Серіалізований рядок токенів Garmin (100% сумісний із форматом `[oauth1, oauth2]` у base64-JSON) скопіюється в буфер обміну (або виведеться в консоль із прапорцем `--stdout`). Вставте його у `GARMIN_TOKENS_USER1='...'` у `.env` (в одинарних лапках, через `nano -w .env` на Linux) і очистіть буфер обміну.
 5. **Для другого користувача:** закрийте перше вікно Інкогніто, відкрийте **нове вікно Інкогніто** (щоб не залишитися в сесії першого акаунта), повторіть кроки 1–4 і збережіть рядок токенів у `GARMIN_TOKENS_USER2`.
 
 ---
@@ -158,7 +160,72 @@ Garmin SSO часто блокує прямий вхід із CLI через Clo
 
 ---
 
-### 7. Деплой у приватний репозиторій GitHub
+### 7. Запуск на Raspberry Pi / Linux (`systemd.timer`)
+
+Працює навіть на **Raspberry Pi Zero W (`armv6l`, 512 МБ RAM, Python 3.11)** завдяки чистим Python-залежностям (`requests` + `requests-oauthlib`).
+
+1. **Створіть `.venv` і встановіть готові бінарні пакети** (без компіляції на ARMv6):
+   ```bash
+   python3 -m venv .venv
+   .venv/bin/python -m pip install --upgrade pip
+   .venv/bin/pip install --only-binary=:all: .
+   ```
+   > Якщо `pip` повідомить про відсутність готового wheel для самого пакета репозиторію, встановіть спершу залежності з `--only-binary=:all:`, а потім локальний пакет із `--no-deps`:
+   > ```bash
+   > .venv/bin/pip install --only-binary=:all: python-dotenv requests requests-oauthlib
+   > .venv/bin/pip install --no-deps .
+   > ```
+
+2. **Увімкніть кеш токенів у `.env`** (відкривайте через `nano -w .env`, щоб довгі токени не переносилися на новий рядок, і огортайте їх в одинарні лапки `'...'`):
+   ```env
+   GARMIN_TOKEN_CACHE_DIR=/home/<user>/.cache/s400-garmin-sync
+   ```
+   Файл кешу перезаписується атомарно з правами `0600` лише коли OAuth2-токен реально оновився (~раз на 24 години), що береже SD-карту.
+
+3. **Створіть `/etc/systemd/system/s400-garmin-sync.service`:**
+   ```ini
+   [Unit]
+   Description=Sync Xiaomi S400 weigh-ins to Garmin Connect
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   Type=oneshot
+   User=<user>
+   WorkingDirectory=/path/to/xiaomi-s400-garmin-sync
+   ExecStart=/path/to/xiaomi-s400-garmin-sync/.venv/bin/s400-garmin-sync sync
+   Nice=15
+   IOSchedulingClass=idle
+   ```
+
+4. **Створіть `/etc/systemd/system/s400-garmin-sync.timer`:**
+   ```ini
+   [Unit]
+   Description=Run Xiaomi S400 to Garmin sync every 2 hours
+
+   [Timer]
+   OnBootSec=5min
+   OnUnitActiveSec=2h
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+5. **Увімкніть таймер і перевірте логи:**
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now s400-garmin-sync.timer
+   sudo systemctl start s400-garmin-sync.service
+   journalctl -u s400-garmin-sync.service -n 50 --no-pager
+   ```
+
+---
+
+### 8. Деплой у приватний репозиторій GitHub
+
+> [!WARNING]
+> **Обмеження IP GitHub Actions (`HTTP 429`):** стандартні хмарні раннери GitHub працюють на IP датацентрів Azure, які часто отримують `429 Too Many Requests` від Garmin / Cloudflare на ендпоїнті `/oauth-service/oauth/exchange/user/2.0` після протухання первинного OAuth2-токена (~24 години). Для стабільної роботи рекомендується локальний запуск із домашнього IP (див. **розділ 7** вище) або **self-hosted runner**.
 
 У вашому **приватному** репозиторії відкрийте **Settings → Secrets and variables → Actions** і додайте:
 

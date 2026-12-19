@@ -11,7 +11,11 @@ import requests
 from requests_oauthlib import OAuth1
 
 from s400_garmin_sync import cli, garmin_auth
-from s400_garmin_sync.cli import complete_ticket_login, extract_garmin_ticket
+from s400_garmin_sync.cli import (
+    complete_ticket_login,
+    extract_garmin_ticket,
+    extract_garmin_ticket_and_login_url,
+)
 
 
 def _json_response(payload: Any, status_code: int = 200) -> requests.Response:
@@ -178,6 +182,89 @@ def test_complete_ticket_exchange_builds_compatible_tokens_and_caches_consumer()
     }
 
 
+@pytest.mark.parametrize(
+    ("raw_input", "expected_ticket", "expected_login_url"),
+    [
+        (
+            "ST-123456-abcDEF_09",
+            "ST-123456-abcDEF_09",
+            "https://sso.garmin.com/sso/embed",
+        ),
+        (
+            '"ST-999-quoted"',
+            "ST-999-quoted",
+            "https://sso.garmin.com/sso/embed",
+        ),
+        (
+            "?ticket=ST-321-queryonly",
+            "ST-321-queryonly",
+            "https://sso.garmin.com/sso/embed",
+        ),
+        (
+            "https://mobile.integration.garmin.com/gcm/android?ticket=ST-777888-abcdef",
+            "ST-777888-abcdef",
+            "https://mobile.integration.garmin.com/gcm/android",
+        ),
+        (
+            "https://mobile.integration.garmin.com/gcm/android?foo=bar&ticket=ST-555-test&x=1#frag",
+            "ST-555-test",
+            "https://mobile.integration.garmin.com/gcm/android",
+        ),
+        (
+            "https://sso.garmin.com/sso/embed?ticket=ST-111-embed&service=test#done",
+            "ST-111-embed",
+            "https://sso.garmin.com/sso/embed",
+        ),
+    ],
+)
+def test_extract_garmin_ticket_and_login_url(
+    raw_input: str,
+    expected_ticket: str,
+    expected_login_url: str,
+) -> None:
+    ticket, login_url = extract_garmin_ticket_and_login_url(raw_input)
+    assert ticket == expected_ticket
+    assert login_url == expected_login_url
+
+
+@pytest.mark.parametrize(
+    ("ticket_input", "expected_login_url"),
+    [
+        (
+            "https://mobile.integration.garmin.com/gcm/android?ticket=ST-424242-mobile",
+            "https://mobile.integration.garmin.com/gcm/android",
+        ),
+        (
+            "https://sso.garmin.com/sso/embed?ticket=ST-424242-embed&foo=bar#section",
+            "https://sso.garmin.com/sso/embed",
+        ),
+        (
+            "ST-424242-bare",
+            "https://sso.garmin.com/sso/embed",
+        ),
+    ],
+)
+def test_complete_ticket_login_forwards_detected_login_url_to_preauthorized(
+    ticket_input: str,
+    expected_login_url: str,
+) -> None:
+    fake_session = _FakeAuthSession()
+
+    complete_ticket_login(
+        ticket_input,
+        domain="garmin.com",
+        session=fake_session,  # type: ignore[arg-type]
+    )
+
+    preauth_calls = [
+        kwargs
+        for url, kwargs in fake_session.get_calls
+        if "/oauth-service/oauth/preauthorized" in url
+    ]
+    assert len(preauth_calls) == 1
+    assert preauth_calls[0]["params"]["login-url"] == expected_login_url
+
+
 def test_complete_ticket_login_returns_base64_json_token_pair() -> None:
     fake_session = _FakeAuthSession()
     redirect_url = "https://mobile.integration.garmin.com/gcm/android?ticket=ST-424242-mock"
@@ -225,11 +312,13 @@ def test_cli_auth_garmin_ticket_interactive_and_stdout(
         ticket: str,
         *,
         domain: str = "garmin.com",
+        login_url: str = "https://sso.garmin.com/sso/embed",
         session: object = None,
         timeout: int | float | tuple[float, float] = 30,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         observed["ticket"] = ticket
         observed["domain"] = domain
+        observed["login_url"] = login_url
         return (
             {
                 "oauth_token": "T1",
@@ -260,7 +349,11 @@ def test_cli_auth_garmin_ticket_interactive_and_stdout(
     exit_code = cli.main(["auth-garmin", "--ticket", "--stdout"])
 
     assert exit_code == 0
-    assert observed == {"ticket": "ST-9001-ok", "domain": "garmin.com"}
+    assert observed == {
+        "ticket": "ST-9001-ok",
+        "domain": "garmin.com",
+        "login_url": "https://mobile.integration.garmin.com/gcm/android",
+    }
     captured = capsys.readouterr()
     token_line = captured.out.strip().splitlines()[-1]
     decoded = json.loads(base64.b64decode(token_line).decode("utf-8"))

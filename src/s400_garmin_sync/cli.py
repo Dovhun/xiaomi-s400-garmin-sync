@@ -11,7 +11,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import requests
 
@@ -23,6 +23,7 @@ from s400_garmin_sync.config import (
 )
 from s400_garmin_sync.garmin_auth import (
     DEFAULT_GARMIN_DOMAIN,
+    GARMIN_SSO_EMBED_URL,
     complete_ticket_exchange,
     dumps_garmin_tokens,
 )
@@ -46,8 +47,14 @@ GARMIN_BROWSER_SSO_URL = (
 GARMIN_TICKET_PREFIX = "ST-"
 
 
-def extract_garmin_ticket(raw_input: str) -> str:
-    """Extract a one-time Garmin SSO ticket (ST-...) from a raw ticket or redirect URL."""
+def extract_garmin_ticket_and_login_url(raw_input: str) -> tuple[str, str]:
+    """Extract a one-time Garmin SSO ticket (ST-...) and matching login-url.
+
+    When a full redirect URL (e.g. https://mobile.integration.garmin.com/gcm/android?ticket=ST-...)
+    is supplied, login-url is derived as ``scheme://netloc/path`` without query or fragment.
+    When only a bare ``ST-...`` ticket is supplied, login-url defaults to
+    ``https://sso.garmin.com/sso/embed``.
+    """
     cleaned = raw_input.strip()
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
         cleaned = cleaned[1:-1].strip()
@@ -55,6 +62,7 @@ def extract_garmin_ticket(raw_input: str) -> str:
         raise ValueError("Garmin ticket input cannot be empty")
 
     candidate = cleaned
+    login_url = GARMIN_SSO_EMBED_URL
     if "ticket=" in cleaned:
         parsed = urlsplit(cleaned)
         query_source = parsed.query if parsed.query else cleaned.lstrip("?")
@@ -62,6 +70,8 @@ def extract_garmin_ticket(raw_input: str) -> str:
         if not tickets or not tickets[0].strip():
             raise ValueError("Redirect URL does not contain a non-empty 'ticket' query parameter")
         candidate = tickets[0].strip()
+        if parsed.scheme and parsed.netloc:
+            login_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
 
     if (
         not candidate.startswith(GARMIN_TICKET_PREFIX)
@@ -72,7 +82,13 @@ def extract_garmin_ticket(raw_input: str) -> str:
             "Invalid Garmin ticket format: expected a single-use 'ST-...' ticket "
             "or a redirect URL containing '?ticket=ST-...'"
         )
-    return candidate
+    return candidate, login_url
+
+
+def extract_garmin_ticket(raw_input: str) -> str:
+    """Extract a one-time Garmin SSO ticket (ST-...) from a raw ticket or redirect URL."""
+    ticket, _login_url = extract_garmin_ticket_and_login_url(raw_input)
+    return ticket
 
 
 def complete_ticket_login(
@@ -84,12 +100,13 @@ def complete_ticket_login(
 ) -> str:
     """Exchange a one-time browser ST-... ticket and return serialized Garmin tokens."""
     register_runtime_secret(ticket_input, emit_ci_mask=False)
-    ticket = extract_garmin_ticket(ticket_input)
+    ticket, login_url = extract_garmin_ticket_and_login_url(ticket_input)
     register_runtime_secret(ticket, emit_ci_mask=False)
 
     oauth1_token, oauth2_token = complete_ticket_exchange(
         ticket,
         domain=domain,
+        login_url=login_url,
         session=session,
         timeout=timeout_seconds,
     )
@@ -230,10 +247,11 @@ def _cmd_auth_garmin(args: argparse.Namespace) -> int:
     if not raw_ticket:
         print(
             "Open the following URL in a fresh Incognito/Private browser window, "
-            "sign in to Garmin Connect, and copy the redirect URL with '?ticket=ST-...':\n"
+            "sign in to Garmin Connect, and copy the FULL redirect URL containing "
+            "'?ticket=ST-...' (required so login-url matches the SSO service URL):\n"
             f"  {GARMIN_BROWSER_SSO_URL}\n"
         )
-        raw_ticket = input("Garmin ST-... ticket or full redirect URL: ").strip()
+        raw_ticket = input("Full redirect URL (or bare ST-... for sso/embed): ").strip()
 
     try:
         dumped = complete_ticket_login(raw_ticket, domain=args.domain)
@@ -244,7 +262,8 @@ def _cmd_auth_garmin(args: argparse.Namespace) -> int:
         logger.error("Garmin ticket exchange failed: %s", exc)
         print(
             "Hint: Garmin ST-... tickets are single-use and expire in ~1 minute. "
-            "Open a fresh Incognito window and generate a new ticket.",
+            "Paste the FULL redirect URL (including https://.../gcm/android?ticket=ST-...) "
+            "from a fresh Incognito window so login-url matches.",
             file=sys.stderr,
         )
         return 1

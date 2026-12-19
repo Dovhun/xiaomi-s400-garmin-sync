@@ -28,7 +28,7 @@ Automated, serverless synchronization of weigh-ins from a **Xiaomi Body Composit
 
 ### 1. Local installation in `.venv`
 
-Clone your **private** repository created from this template and set up Python 3.12+.
+Clone your **private** repository created from this template and set up Python 3.11+ (including Raspberry Pi Zero W `armv6l`).
 
 **Windows (PowerShell):**
 
@@ -58,14 +58,16 @@ Copy [.env.example](.env.example) to `.env` (`.env` is gitignored) and fill in y
 
 ```env
 XIAOMI_USER_ID=1000000000
-XIAOMI_PASS_TOKEN=your_xiaomi_pass_token
+XIAOMI_PASS_TOKEN='your_xiaomi_pass_token'
 XIAOMI_REGION=de
 LOOKBACK_DAYS=7
 MUSCLE_MASS_FIELD=smm
 PROFILES_FILE=profiles.json
+# Optional on Raspberry Pi / local server:
+# GARMIN_TOKEN_CACHE_DIR=~/.cache/s400-garmin-sync
 ```
 
-> Obtain `XIAOMI_USER_ID` and `XIAOMI_PASS_TOKEN` locally using a Xiaomi Cloud token extraction tool (for example, *Xiaomi Cloud Tokens Extractor*). Never commit `.env`, `profiles.json`, token strings, or JSON dumps.
+> Obtain `XIAOMI_USER_ID` and `XIAOMI_PASS_TOKEN` locally using a Xiaomi Cloud token extraction tool (for example, *Xiaomi Cloud Tokens Extractor*). Wrap token values (`XIAOMI_PASS_TOKEN`, `GARMIN_TOKENS_*`) in **single quotes** `'...'` so Base64/special characters (`+`, `/`, `=`, `$`, `#`) do not break `python-dotenv` parsing. On Linux/Raspberry Pi, edit `.env` with `nano -w .env` so long token lines are not line-wrapped. Never commit `.env`, `profiles.json`, token strings, or JSON dumps.
 
 ---
 
@@ -136,7 +138,7 @@ Garmin SSO frequently blocks direct CLI logins with Cloudflare **`HTTP 429 Too M
    ```bash
    s400-garmin-sync auth-garmin --ticket
    ```
-   Paste the full redirect URL or `ST-...` ticket when prompted. The serialized Garmin token string (compatible with the legacy `garth` `[oauth1, oauth2]` base64-JSON format) is copied to your clipboard (or printed if you pass `--stdout`). Paste it into `GARMIN_TOKENS_USER1` in `.env` and clear your clipboard.
+   Paste the **full redirect URL** containing `?ticket=ST-...` when prompted (not just the bare `ST-...` value — the CLI extracts `login-url` from the URL so it matches the SSO `service` URL; a bare `ST-...` defaults to `https://sso.garmin.com/sso/embed` and may fail with `401 Unauthorized`). The serialized Garmin token string (compatible with the legacy `garth` `[oauth1, oauth2]` base64-JSON format) is copied to your clipboard (or printed if you pass `--stdout`). Paste it into `GARMIN_TOKENS_USER1='...'` in `.env` (in single quotes, using `nano -w .env` on Linux) and clear your clipboard.
 5. **For the second user:** Close the Incognito window, open a **brand-new Incognito / Private window** (so browser cookies do not stay logged into the first account), repeat steps 1–4, and save the token string into `GARMIN_TOKENS_USER2`.
 
 ---
@@ -158,7 +160,72 @@ Garmin SSO frequently blocks direct CLI logins with Cloudflare **`HTTP 429 Too M
 
 ---
 
-### 7. Deploy to your private GitHub repository
+### 7. Running on Raspberry Pi / Linux (`systemd.timer`)
+
+Works even on a **Raspberry Pi Zero W (`armv6l`, 512 MB RAM, Python 3.11)** thanks to pure-Python dependencies (`requests` + `requests-oauthlib`).
+
+1. **Create `.venv` and install wheels only** (avoids compiling anything on ARMv6):
+   ```bash
+   python3 -m venv .venv
+   .venv/bin/python -m pip install --upgrade pip
+   .venv/bin/pip install --only-binary=:all: .
+   ```
+   > If `pip` says no wheel is available for the local package itself, install runtime dependencies first with `--only-binary=:all:` and then install the repo with `--no-deps`:
+   > ```bash
+   > .venv/bin/pip install --only-binary=:all: python-dotenv requests requests-oauthlib
+   > .venv/bin/pip install --no-deps .
+   > ```
+
+2. **Enable the token cache in `.env`** (edit with `nano -w .env` so long tokens stay on one line, wrapped in single quotes `'...'`):
+   ```env
+   GARMIN_TOKEN_CACHE_DIR=/home/<user>/.cache/s400-garmin-sync
+   ```
+   Tokens are saved atomically with mode `0600` only when the OAuth2 token actually refreshes (~once every 24h), minimizing SD card writes.
+
+3. **Create `/etc/systemd/system/s400-garmin-sync.service`:**
+   ```ini
+   [Unit]
+   Description=Sync Xiaomi S400 weigh-ins to Garmin Connect
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   Type=oneshot
+   User=<user>
+   WorkingDirectory=/path/to/xiaomi-s400-garmin-sync
+   ExecStart=/path/to/xiaomi-s400-garmin-sync/.venv/bin/s400-garmin-sync sync
+   Nice=15
+   IOSchedulingClass=idle
+   ```
+
+4. **Create `/etc/systemd/system/s400-garmin-sync.timer`:**
+   ```ini
+   [Unit]
+   Description=Run Xiaomi S400 to Garmin sync every 2 hours
+
+   [Timer]
+   OnBootSec=5min
+   OnUnitActiveSec=2h
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+5. **Enable the timer and inspect logs:**
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now s400-garmin-sync.timer
+   sudo systemctl start s400-garmin-sync.service
+   journalctl -u s400-garmin-sync.service -n 50 --no-pager
+   ```
+
+---
+
+### 8. Deploy to your private GitHub repository
+
+> [!WARNING]
+> **GitHub Actions IP Rate Limiting (`HTTP 429`):** Standard GitHub-hosted runners run on Azure datacenter IPs that are frequently rate-limited by Garmin / Cloudflare with `429 Too Many Requests` on `/oauth-service/oauth/exchange/user/2.0` once the initial ~24-hour OAuth2 token expires. For reliable long-term syncing, prefer running locally from a home IP (see **Section 7** above) or use a **self-hosted runner**.
 
 In your **Private** repository, go to **Settings → Secrets and variables → Actions** and configure:
 

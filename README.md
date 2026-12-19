@@ -15,12 +15,12 @@ Automated, serverless synchronization of weigh-ins from a **Xiaomi Body Composit
 
 - **One Xiaomi Home account → multiple Garmin Connect accounts:** Fetches scale history for `yunmai.scales.ms104` in a single cycle and routes measurements across household profiles created inside the scale (`xiaomi_member_id` → `xiaomi_member_name`) with optional weight-range safeguards (`weight_min_kg` / `weight_max_kg`).
 - **No Xiaomi Home app logouts:** Authenticates strictly in memory with `XIAOMI_USER_ID` + `XIAOMI_PASS_TOKEN` (no password login).
-- **Isolated Garmin sessions:** Instantiates a dedicated `garth.Client()` per profile and restores tokens in memory via `client.loads(...)` (never touches global `garth.client`, writes zero files in CI).
+- **Isolated pure-Python Garmin sessions:** Uses a lightweight `requests` + `requests-oauthlib` client with a dedicated `requests.Session` per profile (no `garth` / `pydantic-core` Rust dependency, runs cleanly on Raspberry Pi Zero W `armv6l`). Optionally caches refreshed OAuth2 tokens via `GARMIN_TOKEN_CACHE_DIR` (zero files written in CI when unset).
 - **Stateless deduplication:** Checks existing Garmin Connect weigh-ins within ±60 seconds (using a ±1 day query buffer for timezone differences) and treats HTTP `409 Conflict` as already synced.
 - **In-memory Garmin FIT 2.0 encoder:** Generates valid binary `.fit` payloads (`file_id` + `weight_scale`, CRC-16, proper FIT invalid sentinels for missing bioimpedance fields) without temporary files.
 - **Configurable muscle mass metric:** Supports selecting `smm` (Skeletal Muscle Mass, default, with fallback to `slm`) or `slm` (total Muscle Mass, with fallback to `smm`) via `MUSCLE_MASS_FIELD`.
 - **Per-profile error isolation:** A failure or expired token for one user never blocks other users; the run still exits with a non-zero code so GitHub Actions notifies you.
-- **Built-in secret redaction:** Root `SecretMaskingFilter` masks static secrets, dynamic runtime tokens (`serviceToken`, `ssecurity`, `garth` OAuth1/OAuth2 tokens), and exception tracebacks, and silences verbose HTTP library loggers.
+- **Built-in secret redaction:** Root `SecretMaskingFilter` masks static secrets, dynamic runtime tokens (`serviceToken`, `ssecurity`, Garmin OAuth1/OAuth2 tokens), and exception tracebacks, and silences verbose HTTP library loggers.
 
 ---
 
@@ -136,10 +136,8 @@ Garmin SSO frequently blocks direct CLI logins with Cloudflare **`HTTP 429 Too M
    ```bash
    s400-garmin-sync auth-garmin --ticket
    ```
-   Paste the full redirect URL or `ST-...` ticket when prompted. The serialized `garth` token string is copied to your clipboard (or printed if you pass `--stdout`). Paste it into `GARMIN_TOKENS_USER1` in `.env` and clear your clipboard.
+   Paste the full redirect URL or `ST-...` ticket when prompted. The serialized Garmin token string (compatible with the legacy `garth` `[oauth1, oauth2]` base64-JSON format) is copied to your clipboard (or printed if you pass `--stdout`). Paste it into `GARMIN_TOKENS_USER1` in `.env` and clear your clipboard.
 5. **For the second user:** Close the Incognito window, open a **brand-new Incognito / Private window** (so browser cookies do not stay logged into the first account), repeat steps 1–4, and save the token string into `GARMIN_TOKENS_USER2`.
-
-> You can also run `s400-garmin-sync auth-garmin` without `--ticket` for standard email/password + 2FA login. If Garmin responds with `HTTP 429`, the CLI will automatically guide you to `--ticket`.
 
 ---
 
@@ -171,8 +169,8 @@ In your **Private** repository, go to **Settings → Secrets and variables → A
 | `XIAOMI_USER_ID` | Numeric Xiaomi account ID (`userId`) |
 | `XIAOMI_PASS_TOKEN` | Long-lived Xiaomi `passToken` |
 | `PROFILES_JSON` | Single-line minified JSON array of profiles (`[{...}]`) |
-| `GARMIN_TOKENS_USER1` | Serialized `garth` token string for `person_1` |
-| `GARMIN_TOKENS_USER2` | Serialized `garth` token string for `person_2` |
+| `GARMIN_TOKENS_USER1` | Serialized Garmin token string for `person_1` |
+| `GARMIN_TOKENS_USER2` | Serialized Garmin token string for `person_2` |
 
 #### Repository Variables (optional)
 
@@ -181,6 +179,7 @@ In your **Private** repository, go to **Settings → Secrets and variables → A
 | `XIAOMI_REGION` | `de` | Xiaomi Cloud region (`de`, `cn`, `i2`, `ru`, `sg`, `us`) |
 | `LOOKBACK_DAYS` | `7` | Number of days to sync on each scheduled run (`1..365`) |
 | `MUSCLE_MASS_FIELD` | `smm` | Muscle mass field written to FIT (`smm` or `slm`) |
+| `GARMIN_TOKEN_CACHE_DIR` | *(unset)* | Optional local directory (for Raspberry Pi / servers) to cache refreshed OAuth2 tokens (`<dir>/<alias>.json`, mode `0600`). Written atomically only when a token actually refreshes. |
 
 #### Minifying `profiles.json` safely for `PROFILES_JSON`
 
@@ -213,7 +212,7 @@ python -c "import json, pathlib; print(json.dumps(json.loads(pathlib.Path('profi
 
 - **Garmin SSO `429 Too Many Requests` & token lifetime:**
   - `429` only affects initial interactive login via Garmin SSO; use `s400-garmin-sync auth-garmin --ticket` in a fresh Incognito window to bypass it.
-  - Once created, Garmin **OAuth1 tokens typically stay valid for ~1 year**, and `garth` automatically refreshes short-lived **OAuth2 access tokens** in memory on every sync without re-logging in. When an OAuth1 token eventually expires, one profile will fail with an auth error (without blocking other users) — simply re-run `auth-garmin --ticket` for that user and update their GitHub Secret.
+  - Once created, Garmin **OAuth1 tokens typically stay valid for ~1 year**, and the client automatically refreshes short-lived **OAuth2 access tokens** when less than 60 seconds remain (or once on HTTP `401`). On a Raspberry Pi or local server, set `GARMIN_TOKEN_CACHE_DIR` (outside the git repository) to persist refreshed OAuth2 tokens with `0600` permissions and avoid redundant token exchanges. When an OAuth1 token eventually expires, one profile will fail with an auth error (without blocking other users) — simply re-run `auth-garmin --ticket` for that user and update their secret.
 - **GitHub Actions 60-day schedule auto-pause:**
   - GitHub automatically disables `schedule`-triggered workflows in repositories with no commits for 60 days. When that happens, open **Actions → Sync Xiaomi S400 to Garmin Connect** and click **Enable workflow**.
 - **`PROFILES_JSON must contain a non-empty JSON array of profiles (got dict / str / ...)`:**

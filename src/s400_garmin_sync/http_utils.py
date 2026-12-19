@@ -39,7 +39,7 @@ def is_retryable_status(status_code: int) -> bool:
 
 
 def extract_http_status(exc: BaseException) -> int | None:
-    """Extract an HTTP status code from a requests or garth exception if present."""
+    """Extract an HTTP status code from a requests or HTTP client exception if present."""
     for candidate in (exc, getattr(exc, "error", None), getattr(exc, "__cause__", None)):
         if candidate is None:
             continue
@@ -126,7 +126,7 @@ def call_with_retry[T](
     backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> T:
-    """Run a callable (e.g., garth call) retrying only transient network/5xx errors.
+    """Run a callable (e.g., Garmin API call) retrying only transient network/5xx errors.
 
     Never retries 401, 403, 429, or other 4xx responses.
     """

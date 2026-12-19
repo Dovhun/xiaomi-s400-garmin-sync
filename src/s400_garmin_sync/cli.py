@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import logging
 import os
@@ -14,8 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-import garth.sso
-from garth.http import Client as GarthClient
+import requests
 
 from s400_garmin_sync.config import (
     ConfigError,
@@ -23,15 +21,16 @@ from s400_garmin_sync.config import (
     load_app_config,
     load_xiaomi_config,
 )
-from s400_garmin_sync.garmin_client import (
-    GARMIN_HTTP_TIMEOUT_SECONDS,
-    GARMIN_RETRY_STATUS_FORCELIST,
+from s400_garmin_sync.garmin_auth import (
+    DEFAULT_GARMIN_DOMAIN,
+    complete_ticket_exchange,
+    dumps_garmin_tokens,
 )
-from s400_garmin_sync.http_utils import extract_http_status
+from s400_garmin_sync.garmin_client import GARMIN_HTTP_TIMEOUT_SECONDS
 from s400_garmin_sync.models import ScaleMeasurement, SyncSummary, XiaomiMember
 from s400_garmin_sync.security import (
     configure_logging,
-    register_garth_client_secrets,
+    register_garmin_client_secrets,
     register_runtime_secret,
 )
 from s400_garmin_sync.sync import run_sync
@@ -76,24 +75,28 @@ def extract_garmin_ticket(raw_input: str) -> str:
     return candidate
 
 
-def complete_ticket_login(ticket_input: str, client: GarthClient) -> str:
-    """Exchange a one-time browser ST-... ticket for OAuth1/OAuth2 tokens on an isolated client."""
+def complete_ticket_login(
+    ticket_input: str,
+    *,
+    domain: str = DEFAULT_GARMIN_DOMAIN,
+    session: requests.Session | None = None,
+    timeout_seconds: int = GARMIN_HTTP_TIMEOUT_SECONDS,
+) -> str:
+    """Exchange a one-time browser ST-... ticket and return serialized Garmin tokens."""
     register_runtime_secret(ticket_input, emit_ci_mask=False)
     ticket = extract_garmin_ticket(ticket_input)
     register_runtime_secret(ticket, emit_ci_mask=False)
 
-    client.last_resp = None
-    oauth1_token, oauth2_token = garth.sso._complete_login(ticket, client)
-    client.oauth1_token = oauth1_token
-    client.oauth2_token = oauth2_token
-    register_garth_client_secrets(client)
-    return ticket
-
-
-def _is_rate_limit_error(exc: BaseException) -> bool:
-    if extract_http_status(exc) == 429:
-        return True
-    return "429" in str(exc)
+    oauth1_token, oauth2_token = complete_ticket_exchange(
+        ticket,
+        domain=domain,
+        session=session,
+        timeout=timeout_seconds,
+    )
+    register_garmin_client_secrets({"oauth1_token": oauth1_token, "oauth2_token": oauth2_token})
+    dumped = dumps_garmin_tokens(oauth1_token, oauth2_token)
+    register_runtime_secret(dumped, emit_ci_mask=False)
+    return dumped
 
 
 def _try_copy_to_clipboard(text: str) -> bool:
@@ -223,72 +226,28 @@ def _render_sync_summary(summary: SyncSummary, *, dry_run: bool) -> str:
 def _cmd_auth_garmin(args: argparse.Namespace) -> int:
     configure_logging()
 
-    client = GarthClient()
-    client.configure(
-        domain=args.domain,
-        timeout=GARMIN_HTTP_TIMEOUT_SECONDS,
-        retries=0,
-        status_forcelist=GARMIN_RETRY_STATUS_FORCELIST,
-        telemetry_enabled=False,
-    )
+    raw_ticket = (args.ticket or "").strip()
+    if not raw_ticket:
+        print(
+            "Open the following URL in a fresh Incognito/Private browser window, "
+            "sign in to Garmin Connect, and copy the redirect URL with '?ticket=ST-...':\n"
+            f"  {GARMIN_BROWSER_SSO_URL}\n"
+        )
+        raw_ticket = input("Garmin ST-... ticket or full redirect URL: ").strip()
 
-    if args.ticket is not None:
-        raw_ticket = args.ticket.strip()
-        if not raw_ticket:
-            print(
-                "Open the following URL in a fresh Incognito/Private browser window, "
-                "sign in to Garmin Connect, and copy the redirect URL with '?ticket=ST-...':\n"
-                f"  {GARMIN_BROWSER_SSO_URL}\n"
-            )
-            raw_ticket = input("Garmin ST-... ticket or full redirect URL: ").strip()
-
-        try:
-            complete_ticket_login(raw_ticket, client)
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        except Exception as exc:
-            logger.error("Garmin ticket exchange failed: %s", exc)
-            print(
-                "Hint: Garmin ST-... tickets are single-use and expire in ~1 minute. "
-                "Open a fresh Incognito window and generate a new ticket.",
-                file=sys.stderr,
-            )
-            return 1
-    else:
-        email = input("Garmin Connect email: ").strip()
-        if not email:
-            print("Error: email cannot be empty.", file=sys.stderr)
-            return 1
-        password = getpass.getpass("Garmin Connect password: ")
-        if not password:
-            print("Error: password cannot be empty.", file=sys.stderr)
-            return 1
-        register_runtime_secret(password, emit_ci_mask=False)
-
-        def _prompt_mfa() -> str:
-            return input("Garmin MFA / 2FA code: ").strip()
-
-        try:
-            client.login(email, password, prompt_mfa=_prompt_mfa)
-        except Exception as exc:
-            logger.error("Garmin login failed: %s", exc)
-            if _is_rate_limit_error(exc):
-                print(
-                    "\nGarmin SSO returned HTTP 429 Too Many Requests (Cloudflare rate limit).\n"
-                    "Use browser-assisted ticket login instead:\n"
-                    "  1. Open a fresh Incognito/Private window:\n"
-                    f"     {GARMIN_BROWSER_SSO_URL}\n"
-                    "  2. Sign in and copy the redirect URL containing '?ticket=ST-...'.\n"
-                    "  3. Within 1 minute, run:\n"
-                    "     s400-garmin-sync auth-garmin --ticket",
-                    file=sys.stderr,
-                )
-            return 1
-
-    register_garth_client_secrets(client)
-    dumped = client.dumps()
-    register_runtime_secret(dumped, emit_ci_mask=False)
+    try:
+        dumped = complete_ticket_login(raw_ticket, domain=args.domain)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        logger.error("Garmin ticket exchange failed: %s", exc)
+        print(
+            "Hint: Garmin ST-... tickets are single-use and expire in ~1 minute. "
+            "Open a fresh Incognito window and generate a new ticket.",
+            file=sys.stderr,
+        )
+        return 1
 
     if not args.stdout and _try_copy_to_clipboard(dumped):
         print(
@@ -385,7 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     auth_parser = subparsers.add_parser(
         "auth-garmin",
-        help="Log into Garmin Connect (2FA or --ticket) and output serialized garth tokens.",
+        help="Exchange a browser Garmin SSO ticket (--ticket) for serialized Garmin tokens.",
     )
     auth_parser.add_argument(
         "--domain",
@@ -398,8 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
         const="",
         default=None,
         help=(
-            "Bypass Garmin SSO HTTP 429 using a one-time browser ST-... ticket "
-            "or full redirect URL (omit value to prompt interactively)."
+            "One-time browser ST-... ticket or full redirect URL "
+            "(omit value to prompt interactively)."
         ),
     )
     auth_parser.add_argument(

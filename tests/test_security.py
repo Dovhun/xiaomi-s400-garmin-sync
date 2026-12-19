@@ -14,7 +14,7 @@ from s400_garmin_sync.security import (
     SecretMaskingFilter,
     configure_logging,
     mask_in_ci,
-    register_garth_client_secrets,
+    register_garmin_client_secrets,
 )
 
 
@@ -35,7 +35,7 @@ def test_secret_masking_filter_redacts_both_users_xiaomi_and_tracebacks() -> Non
     mask_filter = SecretMaskingFilter(initial_secrets=[xiaomi_pass, garmin_user1, garmin_user2])
     mask_filter.register_secrets([xiaomi_service, xiaomi_ssec], emit_ci_mask=False)
 
-    fake_garth_client = SimpleNamespace(
+    fake_garmin_client = SimpleNamespace(
         oauth1_token=SimpleNamespace(
             oauth_token=oauth1_tok,
             oauth_token_secret=oauth1_sec,
@@ -46,7 +46,7 @@ def test_secret_masking_filter_redacts_both_users_xiaomi_and_tracebacks() -> Non
             refresh_token=None,
         ),
     )
-    register_garth_client_secrets(fake_garth_client, masking_filter=mask_filter)
+    register_garmin_client_secrets(fake_garmin_client, masking_filter=mask_filter)
     handler.addFilter(mask_filter)
 
     test_logger = logging.getLogger("s400_garmin_sync.test_security_isolated")

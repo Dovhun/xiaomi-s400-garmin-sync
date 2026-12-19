@@ -223,15 +223,19 @@ def _extract_token_attr(obj: Any, attr: str) -> str | None:
     return None
 
 
-def register_garth_client_secrets(
+def register_garmin_client_secrets(
     client: Any,
     *,
     masking_filter: SecretMaskingFilter | None = None,
 ) -> None:
-    """Register internal OAuth1/OAuth2 tokens from a garth.Client instance."""
+    """Register internal OAuth1/OAuth2 tokens from a GarminClient instance or token dict."""
     target_filter = masking_filter if masking_filter is not None else get_active_masking_filter()
-    oauth1 = getattr(client, "oauth1_token", None)
-    oauth2 = getattr(client, "oauth2_token", None)
+    if isinstance(client, dict):
+        oauth1 = client.get("oauth1_token")
+        oauth2 = client.get("oauth2_token")
+    else:
+        oauth1 = getattr(client, "oauth1_token", None)
+        oauth2 = getattr(client, "oauth2_token", None)
 
     candidates = (
         _extract_token_attr(oauth1, "oauth_token"),

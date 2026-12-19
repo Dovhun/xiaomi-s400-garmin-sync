@@ -10,6 +10,7 @@ from typing import Protocol
 
 from s400_garmin_sync.config import AppConfig
 from s400_garmin_sync.fit_encoder import encode_weight_scale_fit
+from s400_garmin_sync.garmin_auth import GARMIN_TOKEN_CACHE_ENV
 from s400_garmin_sync.garmin_client import GarminClient, GarminClientError
 from s400_garmin_sync.models import (
     ProfileSyncResult,
@@ -96,7 +97,14 @@ def _sync_single_profile(
             f"for profile {profile.alias!r}"
         )
 
-    garmin_client = garmin_client_factory(tokens_dump, profile)
+    if garmin_client_factory is _default_garmin_factory and GARMIN_TOKEN_CACHE_ENV in env:
+        garmin_client: GarminUploader = GarminClient(
+            tokens_dump,
+            alias=profile.alias,
+            token_cache_dir=env.get(GARMIN_TOKEN_CACHE_ENV),
+        )
+    else:
+        garmin_client = garmin_client_factory(tokens_dump, profile)
     existing_timestamps = list(garmin_client.get_existing_weight_timestamps(days, now_utc=now_utc))
 
     uploaded = 0

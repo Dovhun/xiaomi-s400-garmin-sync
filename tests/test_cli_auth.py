@@ -1,15 +1,78 @@
-"""Unit tests for Garmin CLI --ticket auth bypass and HTTP 429 guidance."""
+"""Unit tests for Garmin CLI ticket auth and pure-Python OAuth1/OAuth2 exchange."""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import MagicMock
+import base64
+import json
+from typing import Any
 
 import pytest
 import requests
+from requests_oauthlib import OAuth1
 
-from s400_garmin_sync import cli
+from s400_garmin_sync import cli, garmin_auth
 from s400_garmin_sync.cli import complete_ticket_login, extract_garmin_ticket
+
+
+def _json_response(payload: Any, status_code: int = 200) -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = status_code
+    resp.headers["Content-Type"] = "application/json"
+    resp._content = json.dumps(payload).encode("utf-8")
+    return resp
+
+
+def _text_response(text: str, status_code: int = 200) -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = status_code
+    resp._content = text.encode("utf-8")
+    return resp
+
+
+class _FakeAuthSession:
+    """Minimal mock of requests.Session capturing OAuth consumer, preauthorized, and exchange."""
+
+    def __init__(
+        self,
+        *,
+        preauth_text: str = "oauth_token=SYNTH_O1&oauth_token_secret=SYNTH_O1_SEC",
+        exchange_payload: dict[str, Any] | None = None,
+        exchange_status: int = 200,
+    ) -> None:
+        self.get_calls: list[tuple[str, dict[str, Any]]] = []
+        self.post_calls: list[tuple[str, dict[str, Any]]] = []
+        self._preauth_text = preauth_text
+        self._exchange_status = exchange_status
+        self._exchange_payload = exchange_payload or {
+            "scope": "CONNECT_READ CONNECT_WRITE",
+            "jti": "synth-jti-1",
+            "token_type": "bearer",
+            "access_token": "SYNTH_ACCESS_TOKEN",
+            "refresh_token": "SYNTH_REFRESH_TOKEN",
+            "expires_in": 3600,
+            "refresh_token_expires_in": 86400,
+        }
+
+    def get(self, url: str, **kwargs: Any) -> requests.Response:
+        self.get_calls.append((url, kwargs))
+        if url == garmin_auth.OAUTH_CONSUMER_URL:
+            return _json_response(
+                {"consumer_key": "SYNTH_CKEY", "consumer_secret": "SYNTH_CSECRET"}
+            )
+        if "/oauth-service/oauth/preauthorized" in url:
+            return _text_response(self._preauth_text)
+        raise AssertionError(f"Unexpected GET URL: {url}")
+
+    def post(self, url: str, **kwargs: Any) -> requests.Response:
+        self.post_calls.append((url, kwargs))
+        if "/oauth-service/oauth/exchange/user/2.0" in url:
+            return _json_response(self._exchange_payload, status_code=self._exchange_status)
+        raise AssertionError(f"Unexpected POST URL: {url}")
+
+
+@pytest.fixture(autouse=True)
+def _reset_consumer_cache() -> None:
+    garmin_auth.clear_oauth_consumer_cache()
 
 
 @pytest.mark.parametrize(
@@ -49,63 +112,146 @@ def test_extract_garmin_ticket_rejects_invalid_inputs(bad_input: str) -> None:
         extract_garmin_ticket(bad_input)
 
 
-def test_complete_ticket_login_resets_last_resp_and_exchanges_ticket(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_oauth1 = SimpleNamespace(
-        oauth_token="SYNTH_OAUTH1_TOK",
-        oauth_token_secret="SYNTH_OAUTH1_SEC",
-        mfa_token=None,
-    )
-    fake_oauth2 = SimpleNamespace(
-        access_token="SYNTH_OAUTH2_ACCESS",
-        refresh_token="SYNTH_OAUTH2_REFRESH",
+def test_complete_ticket_exchange_builds_compatible_tokens_and_caches_consumer() -> None:
+    fake_session = _FakeAuthSession(
+        preauth_text=(
+            "oauth_token=SYNTH_O1&oauth_token_secret=SYNTH_O1_SEC"
+            "&mfa_token=SYNTH_MFA&mfa_expiration_timestamp=2027-01-01T00:00:00.000"
+        ),
     )
 
-    observed: dict[str, object] = {}
-
-    def fake_complete_login(ticket: str, client: object) -> tuple[object, object]:
-        observed["ticket"] = ticket
-        observed["last_resp_at_call"] = getattr(client, "last_resp", "MISSING")
-        observed["client"] = client
-        return fake_oauth1, fake_oauth2
-
-    monkeypatch.setattr(cli.garth.sso, "_complete_login", fake_complete_login)
-
-    fake_client = SimpleNamespace(
-        last_resp="STALE_RESPONSE",
-        oauth1_token=None,
-        oauth2_token=None,
+    oauth1, oauth2 = garmin_auth.complete_ticket_exchange(
+        "ST-424242-mock",
+        domain="garmin.cn",
+        session=fake_session,  # type: ignore[arg-type]
+        time_fn=lambda: 1_700_000_000.0,
     )
+
+    # Second call must reuse in-memory cached OAuth consumer (no second GET to S3)
+    garmin_auth.complete_ticket_exchange(
+        "ST-424243-mock",
+        domain="garmin.com",
+        session=fake_session,  # type: ignore[arg-type]
+        time_fn=lambda: 1_700_000_100.0,
+    )
+
+    consumer_gets = [c for c in fake_session.get_calls if c[0] == garmin_auth.OAUTH_CONSUMER_URL]
+    assert len(consumer_gets) == 1
+
+    # Verify preauthorized request details
+    preauth_url, preauth_kwargs = fake_session.get_calls[1]
+    assert preauth_url == "https://connectapi.garmin.cn/oauth-service/oauth/preauthorized"
+    assert preauth_kwargs["params"] == {
+        "ticket": "ST-424242-mock",
+        "login-url": "https://sso.garmin.com/sso/embed",
+        "accepts-mfa-tokens": "true",
+    }
+    assert preauth_kwargs["headers"]["User-Agent"] == "com.garmin.android.apps.connectmobile"
+    assert isinstance(preauth_kwargs["auth"], OAuth1)
+
+    # Verify exchange request details
+    exchange_url, exchange_kwargs = fake_session.post_calls[0]
+    assert exchange_url == "https://connectapi.garmin.cn/oauth-service/oauth/exchange/user/2.0"
+    assert isinstance(exchange_kwargs["auth"], OAuth1)
+    assert exchange_kwargs["auth"].client.resource_owner_key == "SYNTH_O1"
+    assert exchange_kwargs["auth"].client.resource_owner_secret == "SYNTH_O1_SEC"
+    assert exchange_kwargs["data"] == {"mfa_token": "SYNTH_MFA"}
+
+    # Verify token format and computed timestamps
+    assert oauth1 == {
+        "oauth_token": "SYNTH_O1",
+        "oauth_token_secret": "SYNTH_O1_SEC",
+        "mfa_token": "SYNTH_MFA",
+        "mfa_expiration_timestamp": "2027-01-01T00:00:00.000",
+        "domain": "garmin.cn",
+    }
+    assert oauth2 == {
+        "scope": "CONNECT_READ CONNECT_WRITE",
+        "jti": "synth-jti-1",
+        "token_type": "bearer",
+        "access_token": "SYNTH_ACCESS_TOKEN",
+        "refresh_token": "SYNTH_REFRESH_TOKEN",
+        "expires_in": 3600,
+        "expires_at": 1_700_003_600,
+        "refresh_token_expires_in": 86400,
+        "refresh_token_expires_at": 1_700_086_400,
+    }
+
+
+def test_complete_ticket_login_returns_base64_json_token_pair() -> None:
+    fake_session = _FakeAuthSession()
     redirect_url = "https://mobile.integration.garmin.com/gcm/android?ticket=ST-424242-mock"
 
-    ticket = complete_ticket_login(redirect_url, fake_client)  # type: ignore[arg-type]
+    dumped = complete_ticket_login(
+        redirect_url,
+        domain="garmin.com",
+        session=fake_session,  # type: ignore[arg-type]
+    )
 
-    assert ticket == "ST-424242-mock"
-    assert observed["ticket"] == "ST-424242-mock"
-    assert observed["last_resp_at_call"] is None
-    assert observed["client"] is fake_client
-    assert fake_client.oauth1_token is fake_oauth1
-    assert fake_client.oauth2_token is fake_oauth2
+    decoded = json.loads(base64.b64decode(dumped).decode("utf-8"))
+    assert isinstance(decoded, list)
+    assert len(decoded) == 2
+    oauth1_dict, oauth2_dict = decoded
+    for key in (
+        "oauth_token",
+        "oauth_token_secret",
+        "mfa_token",
+        "mfa_expiration_timestamp",
+        "domain",
+    ):
+        assert key in oauth1_dict
+    for key in (
+        "access_token",
+        "refresh_token",
+        "expires_in",
+        "expires_at",
+        "refresh_token_expires_in",
+        "refresh_token_expires_at",
+        "token_type",
+        "scope",
+        "jti",
+    ):
+        assert key in oauth2_dict
+    assert fake_session.post_calls[0][1]["data"] is None
 
 
 def test_cli_auth_garmin_ticket_interactive_and_stdout(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fake_oauth1 = SimpleNamespace(oauth_token="T1", oauth_token_secret="S1", mfa_token=None)
-    fake_oauth2 = SimpleNamespace(access_token="A2", refresh_token="R2")
+    observed: dict[str, object] = {}
 
-    fake_client = MagicMock()
-    fake_client.last_resp = "OLD"
-    fake_client.dumps.return_value = "SYNTH_DUMPED_GARTH_TOKENS"
+    def fake_exchange(
+        ticket: str,
+        *,
+        domain: str = "garmin.com",
+        session: object = None,
+        timeout: int | float | tuple[float, float] = 30,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        observed["ticket"] = ticket
+        observed["domain"] = domain
+        return (
+            {
+                "oauth_token": "T1",
+                "oauth_token_secret": "S1",
+                "mfa_token": None,
+                "mfa_expiration_timestamp": None,
+                "domain": domain,
+            },
+            {
+                "access_token": "A2",
+                "refresh_token": "R2",
+                "expires_in": 3600,
+                "expires_at": 1_700_003_600,
+                "refresh_token_expires_in": 86400,
+                "refresh_token_expires_at": 1_700_086_400,
+                "token_type": "bearer",
+                "scope": "CONNECT_READ",
+                "jti": "jti-1",
+            },
+        )
 
-    monkeypatch.setattr(cli, "GarthClient", lambda: fake_client)
-    monkeypatch.setattr(
-        cli.garth.sso,
-        "_complete_login",
-        lambda ticket, client: (fake_oauth1, fake_oauth2),
-    )
+    monkeypatch.setattr(cli, "complete_ticket_exchange", fake_exchange)
     monkeypatch.setattr(
         "builtins.input",
         lambda _prompt="": "https://mobile.integration.garmin.com/gcm/android?ticket=ST-9001-ok",
@@ -114,32 +260,70 @@ def test_cli_auth_garmin_ticket_interactive_and_stdout(
     exit_code = cli.main(["auth-garmin", "--ticket", "--stdout"])
 
     assert exit_code == 0
-    assert fake_client.last_resp is None
-    assert fake_client.oauth1_token is fake_oauth1
-    assert fake_client.oauth2_token is fake_oauth2
+    assert observed == {"ticket": "ST-9001-ok", "domain": "garmin.com"}
     captured = capsys.readouterr()
-    assert "SYNTH_DUMPED_GARTH_TOKENS" in captured.out
+    token_line = captured.out.strip().splitlines()[-1]
+    decoded = json.loads(base64.b64decode(token_line).decode("utf-8"))
+    assert decoded[0]["oauth_token"] == "T1"
+    assert decoded[1]["access_token"] == "A2"
 
 
-def test_cli_auth_garmin_prints_ticket_hint_on_http_429(
+def test_cli_auth_garmin_ticket_failure_prints_hint(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     resp = requests.Response()
-    resp.status_code = 429
-    rate_limit_error = requests.HTTPError("429 Client Error: Too Many Requests", response=resp)
+    resp.status_code = 401
+    http_err = requests.HTTPError("401 Unauthorized", response=resp)
 
-    fake_client = MagicMock()
-    fake_client.login.side_effect = rate_limit_error
+    def fake_exchange(*args: Any, **kwargs: Any) -> Any:
+        raise http_err
 
-    monkeypatch.setattr(cli, "GarthClient", lambda: fake_client)
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "user@example.com")
-    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt="": "SYNTH_PASSWORD")
+    monkeypatch.setattr(cli, "complete_ticket_exchange", fake_exchange)
 
-    exit_code = cli.main(["auth-garmin"])
+    exit_code = cli.main(["auth-garmin", "--ticket", "ST-9001-expired", "--stdout"])
 
     assert exit_code == 1
     captured = capsys.readouterr()
-    assert "429" in captured.err
-    assert "--ticket" in captured.err
-    assert "sso.garmin.com" in captured.err
+    assert "single-use" in captured.err
+    assert "Incognito" in captured.err
+
+
+def test_cli_auth_garmin_without_ticket_flag_prompts_for_sso_ticket(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "complete_ticket_exchange",
+        lambda ticket, **kwargs: (
+            {
+                "oauth_token": "T_PROMPT",
+                "oauth_token_secret": "S_PROMPT",
+                "mfa_token": None,
+                "mfa_expiration_timestamp": None,
+                "domain": "garmin.com",
+            },
+            {
+                "access_token": "A_PROMPT",
+                "refresh_token": "R_PROMPT",
+                "expires_in": 3600,
+                "expires_at": 1_700_003_600,
+                "refresh_token_expires_in": None,
+                "refresh_token_expires_at": None,
+                "token_type": "bearer",
+                "scope": None,
+                "jti": None,
+            },
+        ),
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "ST-7777-prompted")
+
+    exit_code = cli.main(["auth-garmin", "--stdout"])
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "sso.garmin.com" in captured.out
+    token_line = captured.out.strip().splitlines()[-1]
+    decoded = json.loads(base64.b64decode(token_line).decode("utf-8"))
+    assert decoded[0]["oauth_token"] == "T_PROMPT"

@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from typing import TypeVar
 
 import requests
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
 DEFAULT_READ_TIMEOUT_SECONDS = 30.0
@@ -118,7 +120,7 @@ def request_with_retry(
     raise last_exc
 
 
-def call_with_retry[T](
+def call_with_retry(
     operation: Callable[[], T],
     *,
     operation_name: str,

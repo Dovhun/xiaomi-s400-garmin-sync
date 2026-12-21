@@ -18,7 +18,7 @@ It has zero compiled or Rust dependencies (no `garth`, `pydantic`, or `curl-cffi
 - **One Xiaomi account to multiple Garmin accounts:** Routes weigh-ins across household profiles using `xiaomi_member_id` (priority 1) or `xiaomi_member_name` (priority 2), with optional `weight_min_kg` / `weight_max_kg` safeguards.
 - **Stateless deduplication:** Checks existing Garmin weigh-ins within ±60 seconds (queried with a ±1 day timezone buffer) and treats HTTP `409 Conflict` as already uploaded.
 - **Pure-Python runtime:** Custom in-memory FIT 2.0 encoder, Xiaomi Cloud RC4 client, and Garmin OAuth1/OAuth2 client with no C/Rust build step.
-- **Secure v2 token cache:** Optional local cache persists only the short-lived OAuth2 token and a SHA-256 hash of the OAuth1 identifier (`0600` permissions), avoiding unnecessary token exchanges and reducing SD card wear.
+- **Secure v2 token cache:** Optional local cache persists only the short-lived OAuth2 access token (`access_token`, `expires_in`, `expires_at`, `token_type`) and a SHA-256 hash of the OAuth1 identifier (`0600` permissions), omitting `refresh_token` and OAuth1 secrets, avoiding unnecessary token exchanges and reducing SD card wear.
 - **Home-IP execution without `429` blocks:** Designed to run locally on a Raspberry Pi or home server via `systemd.timer` to avoid Cloudflare/Garmin datacenter rate limits.
 - **Per-profile isolation:** Separate `requests.Session` instances per profile; a failure or expired token for one user never blocks other profiles, and partial upload counts are preserved.
 
@@ -95,9 +95,10 @@ pip install .
 
 ### 1. Xiaomi Home Cloud credentials (`.env`)
 
-1. Copy `.env.example` to `.env` (`.env` is gitignored):
+1. Copy `.env.example` to `.env` (`.env` is gitignored) and restrict permissions on Linux/macOS:
    ```bash
    cp .env.example .env
+   chmod 600 .env
    ```
 2. Extract your Xiaomi account `XIAOMI_USER_ID` (numeric user ID) and long-lived `XIAOMI_PASS_TOKEN` locally using a Xiaomi Cloud token extractor (for example, *Xiaomi Cloud Tokens Extractor*). Using `passToken` authenticates in memory and does not log out the Xiaomi Home mobile app.
 3. Set `XIAOMI_REGION` to match your Xiaomi Home app region: `de` (default, Europe), `us`, `sg`, `ru`, `i2`, or `cn` (Mainland China; requires numeric `XIAOMI_USER_ID`).
@@ -115,20 +116,20 @@ s400-garmin-sync fetch --days 14
 
 Direct username/password CLI logins to Garmin SSO are frequently blocked by Cloudflare (`429 Too Many Requests`). Authenticate via a browser-issued one-time SSO ticket instead:
 
-1. Run:
+1. Run (interactive prompt is recommended over passing `--ticket VALUE` on the command line so the ticket is not recorded in shell history or `ps`; use `--ticket -` to read from stdin):
    ```bash
-   s400-garmin-sync auth-garmin --ticket
+   s400-garmin-sync auth-garmin
    ```
 2. Open the printed Garmin SSO URL in a **fresh Incognito / Private browser window** and sign in (including 2FA if enabled).
 3. Copy the **full redirect URL** containing `?ticket=ST-...` from the browser address bar (or from **DevTools → Network** if the browser shows a blank/error page on `mobile.integration.garmin.com`).
 4. Paste the full redirect URL into the CLI prompt **within ~1 minute** (Garmin `ST-...` tickets are single-use and expire rapidly).
    - The CLI automatically extracts `login-url` from the full redirect URL (`https://mobile.integration.garmin.com/gcm/android` or `https://sso.garmin.com/sso/embed`) so it matches the SSO `service` parameter. Pasting only a bare `ST-...` defaults to `https://sso.garmin.com/sso/embed` and will fail with `401 Unauthorized` if the ticket was issued for another service URL.
-   - The resulting serialized token string is copied to your clipboard (or printed when `--stdout` is passed). Paste it into `GARMIN_TOKENS_USER1='...'` in `.env` and clear your clipboard.
+   - The resulting serialized token string is copied to your clipboard (or printed when `--stdout` is passed). Paste it into `GARMIN_TOKENS_USER1='...'` in `.env` and clear your clipboard (and clipboard history/sync such as Win+V if enabled, or pass `--stdout` to skip the clipboard).
 5. For a second household member, close the Incognito window, open a **new** Incognito window, repeat steps 1–4, and save the token into `GARMIN_TOKENS_USER2='...'`.
 
 ### 3. Household profiles (`profiles.json`)
 
-Copy `profiles.example.json` to `profiles.json` (`profiles.json` is gitignored) and fill in the `xiaomi_member_id` values discovered via `fetch`:
+Copy `profiles.example.json` to `profiles.json` (`profiles.json` and `profiles.*.json` are gitignored; restrict with `chmod 600 profiles.json` on Linux/macOS) and fill in the `xiaomi_member_id` values discovered via `fetch`:
 
 ```json
 [
@@ -181,8 +182,8 @@ The entry point is `s400-garmin-sync` (or `python -m s400_garmin_sync`).
 
 | Command | Flags | Description |
 |---|---|---|
-| `fetch` | `--days N` (`1..365`), `--dump-json PATH` | Lists scale members and recent measurements from Xiaomi Cloud; optionally writes raw JSON (`0600` on POSIX) |
-| `auth-garmin` | `--ticket [VALUE]`, `--domain garmin.com\|garmin.cn`, `--stdout` | Exchanges a one-time Garmin SSO redirect URL / `ST-...` ticket for serialized tokens |
+| `fetch` | `--days N` (`1..365`), `--dump-json PATH` | Lists scale members and recent measurements from Xiaomi Cloud; optionally writes raw JSON atomically (`0600` on POSIX, refusing symlinks) |
+| `auth-garmin` | `[--ticket [VALUE\|-]]`, `--domain garmin.com\|garmin.cn`, `--stdout` | Exchanges a one-time Garmin SSO redirect URL / `ST-...` ticket (interactive prompt recommended, or `-` via stdin) for serialized tokens |
 | `sync` | `--dry-run`, `--days N` (`1..365`) | Fetches weigh-ins, routes across profiles, deduplicates, encodes FIT in memory, and uploads to Garmin Connect |
 
 ### Common examples
@@ -194,11 +195,11 @@ s400-garmin-sync fetch --days 14
 # Save raw Xiaomi JSON outside the repository for debugging (written with mode 0600)
 s400-garmin-sync fetch --days 14 --dump-json /tmp/s400_dump.json
 
-# Generate Garmin tokens interactively and print to stdout (useful over SSH)
-s400-garmin-sync auth-garmin --ticket --stdout
+# Generate Garmin tokens interactively and print to stdout (useful over SSH / avoids clipboard history)
+s400-garmin-sync auth-garmin --stdout
 
 # Generate tokens for a Mainland China Garmin account
-s400-garmin-sync auth-garmin --domain garmin.cn --ticket --stdout
+s400-garmin-sync auth-garmin --domain garmin.cn --stdout
 
 # Full dry-run (no uploads to Garmin Connect)
 s400-garmin-sync sync --dry-run --days 14
@@ -215,15 +216,21 @@ s400-garmin-sync sync
 
 Running on a home server or Raspberry Pi uses your residential IP and local v2 token cache, avoiding datacenter `429` blocks.
 
-1. **Prepare the installation directory and token cache** (replace `youruser` with your Linux username):
+1. **Prepare the installation directory, permissions, and token cache** (replace `youruser` with your Linux username):
    ```bash
    sudo mkdir -p /srv/s400-garmin-sync/token_cache
    sudo chown -R youruser:youruser /srv/s400-garmin-sync
    chmod 700 /srv/s400-garmin-sync/token_cache
    ```
-   Clone the repository into `/srv/s400-garmin-sync`, create `.venv`, configure `.env` (`nano -w /srv/s400-garmin-sync/.env`) and `profiles.json`, and enable the cache in `.env`:
+   Clone the repository into `/srv/s400-garmin-sync`, create `.venv`, configure `.env` (`nano -w /srv/s400-garmin-sync/.env`) and `profiles.json`, restrict file permissions so secrets are readable only by `youruser`, and enable the cache (plus optional local OAuth consumer credentials to avoid fetching from external S3) in `.env`:
+   ```bash
+   chmod 600 /srv/s400-garmin-sync/.env /srv/s400-garmin-sync/profiles.json
+   ```
    ```env
    GARMIN_TOKEN_CACHE_DIR=/srv/s400-garmin-sync/token_cache
+   # Optional: avoid fetching OAuth consumer credentials from external S3 at runtime
+   # GARMIN_OAUTH_CONSUMER_KEY='...'
+   # GARMIN_OAUTH_CONSUMER_SECRET='...'
    ```
 
 2. **Create `/etc/systemd/system/s400-garmin-sync.service`:**
@@ -240,7 +247,16 @@ Running on a home server or Raspberry Pi uses your residential IP and local v2 t
    ExecStart=/srv/s400-garmin-sync/.venv/bin/s400-garmin-sync sync
    Nice=15
    IOSchedulingClass=idle
+   UMask=0077
+   NoNewPrivileges=true
+   PrivateTmp=true
+   ProtectSystem=strict
+   ProtectHome=true
+   ReadWritePaths=/srv/s400-garmin-sync/token_cache
    ```
+
+   > [!NOTE]
+   > If your installation or `.venv` lives under `/home/...` instead of `/srv/s400-garmin-sync`, replace `ProtectHome=true` with `ProtectHome=read-only` (keeping `ReadWritePaths` pointing to your `token_cache` directory) so systemd allows reading the project and `.venv`.
 
 3. **Create `/etc/systemd/system/s400-garmin-sync.timer`:**
    ```ini
@@ -269,14 +285,14 @@ Running on a home server or Raspberry Pi uses your residential IP and local v2 t
 ### Alternative: GitHub Actions
 
 > [!CAUTION]
-> **Privacy:** Never run `.github/workflows/sync.yml` in a **public** repository — workflow logs contain weigh-in timestamps, profile aliases, and weights. Always use a **private** repository.
+> **Privacy:** Never run `.github/workflows/sync.yml` in a **public** repository — workflow logs contain weigh-in timestamps, profile aliases, and weights. Always use a **private** repository (`sync.yml` also checks repository visibility via the GitHub REST API before loading secrets or checking out code, and uses `persist-credentials: false`).
 
 > [!WARNING]
 > **Garmin `429 Too Many Requests` on GitHub-hosted runners:** Standard GitHub Actions runners use Azure datacenter IPs that are frequently rate-limited by Garmin / Cloudflare with `429 Too Many Requests` when refreshing the ~24-hour OAuth2 access token (`POST /oauth-service/oauth/exchange/user/2.0`). For reliable unattended syncing, run on a home server / Raspberry Pi (`systemd.timer` above) or attach a **self-hosted runner**.
 
 If you still want to use `.github/workflows/sync.yml` (runs every 2 hours via `17 */2 * * *` and supports manual `workflow_dispatch` with `dry_run` and `days` inputs), configure these in **Settings → Secrets and variables → Actions** of your private repository:
 
-- **Secrets:** `XIAOMI_USER_ID`, `XIAOMI_PASS_TOKEN`, `PROFILES_JSON`, `GARMIN_TOKENS_USER1`, `GARMIN_TOKENS_USER2` (leave `GARMIN_TOKENS_USER2` empty if syncing 1 user; add extra secrets to `sync.yml` `env:` for 3+ users).
+- **Secrets:** `XIAOMI_USER_ID`, `XIAOMI_PASS_TOKEN`, `PROFILES_JSON`, `GARMIN_TOKENS_USER1`, `GARMIN_TOKENS_USER2` (leave `GARMIN_TOKENS_USER2` empty if syncing 1 user; add extra secrets to `sync.yml` `env:` for 3+ users). Optional secrets `GARMIN_OAUTH_CONSUMER_KEY` and `GARMIN_OAUTH_CONSUMER_SECRET` can also be set to avoid runtime fetches from external S3.
 - **Variables (optional):** `XIAOMI_REGION` (default `de`), `LOOKBACK_DAYS` (default `7`), `MUSCLE_MASS_FIELD` (default `smm`). Do **not** set `GARMIN_TOKEN_CACHE_DIR` on ephemeral CI runners.
 
 Generate a single-line minified `PROFILES_JSON` safely on any OS (avoids PowerShell 5.1 unwrapping single-item JSON arrays):
@@ -289,10 +305,10 @@ python -c "import json, pathlib; print(json.dumps(json.loads(pathlib.Path('profi
 
 ## Security & Token Cache
 
-- **Disk token cache v2 (`GARMIN_TOKEN_CACHE_DIR`):** Stores only `{"version": 2, "oauth1_token_sha256": "...", "oauth2_token": {...}}`. Long-lived OAuth1 secrets (`oauth_token`, `oauth_token_secret`, `mfa_token`) are **never** written to disk. Cache ownership is verified using constant-time `hmac.compare_digest` against the SHA-256 digest of the active OAuth1 token; legacy or corrupt cache files are ignored and safely overwritten on the next refresh.
-- **Atomic writes & filesystem permissions:** Cache files are written via `tempfile.mkstemp` + `fsync` + `os.replace` with `0700` directory permissions and `0600` file permissions. Filenames append an 8-character SHA-256 hash of the exact profile alias (`<alias>-<hash>.json`) and validate `is_relative_to(base_dir)` to prevent path traversal and alias collisions.
-- **Domain & redirect allowlists:** Garmin API/OAuth domains are strictly restricted to `garmin.com` and `garmin.cn`. Xiaomi `serviceLogin` redirects must use `https://` on `mi.com` or `xiaomi.com` before `clientSign` is sent.
-- **Secret redaction:** Root `SecretMaskingFilter` redacts registered secrets (including URL-encoded forms), sensitive key/value patterns (`passToken`, `serviceToken`, `ssecurity`, `oauth_token`, `oauth_token_secret`, `mfa_token`, `access_token`, `refresh_token`, `consumer_secret`, `clientSign`, `ticket`, `Authorization`, `Cookie`, `Bearer`), exception tracebacks, and error strings printed to `stdout` in the sync summary. Verbose HTTP library loggers are pinned to `WARNING`.
+- **Disk token cache v2 (`GARMIN_TOKEN_CACHE_DIR`):** Stores only `{"version": 2, "oauth1_token_sha256": "...", "oauth2_token": {"token_type": ..., "access_token": ..., "expires_in": ..., "expires_at": ...}}`. Long-lived OAuth1 secrets (`oauth_token`, `oauth_token_secret`, `mfa_token`) and OAuth2 `refresh_token` fields are **never** written to disk. Cache ownership is verified using constant-time `hmac.compare_digest` against the SHA-256 digest of the active OAuth1 token; cache reads validate `os.lstat` (rejecting symlinks and files > 64 KiB) and warn on permissive POSIX modes, while legacy or corrupt cache files are ignored and safely overwritten on the next refresh.
+- **Atomic writes & filesystem permissions:** Both token cache files and `fetch --dump-json` outputs are written atomically via `tempfile.mkstemp` + `os.fchmod(..., 0o600)` + `fsync` + `os.replace`, refusing symlinks. Cache filenames truncate sanitized aliases to 64 characters, append an 8-character SHA-256 hash (`<alias>-<hash>.json`), and enforce `is_relative_to(base_dir)` to prevent path traversal, `ENAMETOOLONG`, and alias collisions. On POSIX, `config.py` loads `.env` strictly from the current working directory (without traversing parent directories) and warns if `.env` or `PROFILES_FILE` is readable by group/others (`mode & 0o077 != 0`).
+- **Domain, redirect, & payload allowlists:** Garmin API/OAuth domains are strictly restricted to `garmin.com` and `garmin.cn`, and Xiaomi API regions are validated against `SUPPORTED_XIAOMI_REGIONS` in `xiaomi_home_base_url()`. All API and OAuth HTTP requests pass `allow_redirects=False` and reject `3xx` redirects. Xiaomi `serviceLogin` redirects must use `https://` on `mi.com` or `xiaomi.com` before `clientSign` is sent. Runtime `OAUTH_CONSUMER_URL` fetches stream at most 16 KiB and validate key/secret length and character set.
+- **Secret redaction:** Root `SecretMaskingFilter` redacts registered secrets (raw, whitespace-trimmed, and URL-encoded forms, including CI `::add-mask::`), sensitive key/value patterns (`passToken`, `serviceToken`, `ssecurity`, `oauth_token`, `oauth_token_secret`, `oauth_signature`, `mfa_token`, `access_token`, `refresh_token`, `consumer_secret`, `clientSign`, `ticket`, `Authorization`, `Cookie`, `Bearer`), sensitive Xiaomi session cookies (`serviceToken`, `*_slh`, `*_ph`), exception tracebacks, and error strings printed to `stdout` in the sync summary. Verbose HTTP library loggers are pinned to `WARNING`.
 - **Rate-limit safety:** HTTP `401`, `403`, and `429` are never retried (except a single non-nested OAuth2 token refresh on `401`). Bounded exponential backoff applies strictly to transient network and `5xx` errors.
 
 ---
@@ -326,6 +342,13 @@ Install development dependencies (`mypy`, `pytest`, `ruff` are in `[project.opti
 
 ```bash
 pip install -e ".[dev]"
+```
+
+For hash-verified installs (matching `.github/workflows/ci.yml` and `.github/workflows/sync.yml`), use `requirements-build.lock` with `requirements-dev.lock` or `requirements.lock`:
+
+```bash
+python -m pip install --require-hashes -r requirements-build.lock -r requirements-dev.lock
+python -m pip install --no-deps --no-build-isolation -e .
 ```
 
 Run the full local verification suite (matching `.github/workflows/ci.yml` across Python 3.11 and 3.12):

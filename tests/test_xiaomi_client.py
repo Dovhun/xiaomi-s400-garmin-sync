@@ -158,6 +158,7 @@ def test_xiaomi_client_auth_rc4_headers_and_fetch_two_users() -> None:
     captured_urls: list[str] = []
 
     def fake_request(method: str, url: str, **kwargs: Any) -> requests.Response:
+        assert kwargs.get("allow_redirects") is False
         captured_urls.append(url)
         if "serviceLogin" in url:
             body = LOGIN_RESPONSE_PREFIX + json.dumps(
@@ -176,7 +177,14 @@ def test_xiaomi_client_auth_rc4_headers_and_fetch_two_users() -> None:
             return _make_response(
                 200,
                 text="ok",
-                cookies={"serviceToken": "SYNTHETIC_SERVICE_TOKEN_VALUE", "userId": "12345678"},
+                cookies={
+                    "serviceToken": "SYNTHETIC_SERVICE_TOKEN_VALUE",
+                    "xiaomiio_slh": "SYNTH_SLH_COOKIE_SECRET",
+                    "xiaomiio_ph": "SYNTH_PH_COOKIE_SECRET",
+                    "auth_ok": "true",
+                    "session_extra": "SYNTH_SESSION_EXTRA_99",
+                    "userId": "12345678",
+                },
             )
 
         if "getUserDataByPage" in url:
@@ -251,6 +259,19 @@ def test_xiaomi_client_auth_rc4_headers_and_fetch_two_users() -> None:
     assert captured_api_headers[0]["MIOT-ENCRYPT-ALGORITHM"] == "ENCRYPT-RC4"
     assert captured_api_headers[0]["x-xiaomi-protocal-flag-cli"] == "PROTOCAL-HTTP2"
     assert captured_api_headers[0]["MIOT-REQUEST-MODEL"] == "yunmai.scales.ms104"
+
+    from s400_garmin_sync.security import get_active_masking_filter
+
+    masker = get_active_masking_filter()
+    masked = masker.mask_text(
+        "slh=SYNTH_SLH_COOKIE_SECRET ph=SYNTH_PH_COOKIE_SECRET "
+        "extra=SYNTH_SESSION_EXTRA_99 flag=true uid=12345678"
+    )
+    assert "SYNTH_SLH_COOKIE_SECRET" not in masked
+    assert "SYNTH_PH_COOKIE_SECRET" not in masked
+    assert "SYNTH_SESSION_EXTRA_99" not in masked
+    assert "flag=true" in masked
+    assert "12345678" in masked
 
 
 def test_pagination_stops_on_non_decreasing_cursor() -> None:
@@ -520,3 +541,42 @@ def test_xiaomi_optional_account_list_returns_empty_on_api_error() -> None:
     client._api_request = MagicMock(side_effect=RuntimeError("endpoint unavailable"))  # type: ignore[method-assign]
 
     assert client._fetch_account_list_optional() == []
+
+
+@pytest.mark.parametrize(
+    "bad_region",
+    ["mars", "evil.example#", "de.evil.example", "us/foo"],
+)
+def test_xiaomi_home_base_url_and_client_reject_unsupported_regions(bad_region: str) -> None:
+    from s400_garmin_sync.xiaomi_client import XiaomiAPIError, xiaomi_home_base_url
+
+    with pytest.raises(XiaomiAPIError, match="Unsupported Xiaomi region"):
+        xiaomi_home_base_url(bad_region)
+
+    cfg = XiaomiConfig(user_id="12345", pass_token="SYNTH_PASS", region=bad_region)
+    with pytest.raises(XiaomiAPIError, match="Unsupported Xiaomi region"):
+        XiaomiCloudClient(cfg, session=MagicMock(spec=requests.Session))
+
+
+def test_xiaomi_api_request_rejects_non_dict_json_and_overflow_timestamps() -> None:
+    from s400_garmin_sync.xiaomi_client import XiaomiAPIError, _parse_timestamp_ms
+
+    assert _parse_timestamp_ms(10**20) is None
+
+    ssecurity_raw = b"synthetic-ssecurity-key-16b!"
+    cfg = XiaomiConfig(user_id="12345", pass_token="SYNTH_PASS", region="de")
+    session = MagicMock(spec=requests.Session)
+
+    def _return_list(_method: str, _url: str, **kwargs: Any) -> requests.Response:
+        nonce = base64.b64decode(kwargs["data"]["_nonce"])
+        signed_nonce = generate_signed_nonce(ssecurity_raw, nonce)
+        plaintext = json.dumps(["unexpected", "list"]).encode("utf-8")
+        return _make_response(200, content=base64.b64encode(rc4_crypt(signed_nonce, plaintext)))
+
+    session.request.side_effect = _return_list
+    client = XiaomiCloudClient(cfg, session=session, sleep_fn=lambda _: None)
+    client._ssecurity = ssecurity_raw
+    client._cookies_header = "serviceToken=SYNTH_ST"
+
+    with pytest.raises(XiaomiAPIError, match="expected JSON object"):
+        client._api_request("/eco/common/scale/getUserDataByPage", {})

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections.abc import Callable
@@ -71,11 +72,14 @@ def _normalize_garmin_timestamp(raw: Any) -> datetime | None:
     else:
         return None
 
-    if numeric <= 0:
+    if not math.isfinite(numeric) or numeric <= 0:
         return None
     # Garmin returns milliseconds since epoch (>= 10^11); handle seconds defensively.
     seconds = numeric / 1000.0 if numeric >= 100_000_000_000 else numeric
-    return datetime.fromtimestamp(seconds, tz=UTC)
+    try:
+        return datetime.fromtimestamp(seconds, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def extract_weight_timestamps(payload: Any) -> list[datetime]:
@@ -296,8 +300,13 @@ class GarminClient:
                     files=files,
                     headers=headers,
                     timeout=self._timeout_seconds,
+                    allow_redirects=False,
                 )
                 response.raise_for_status()
+                if 300 <= response.status_code < 400:
+                    raise GarminClientError(
+                        f"Unexpected HTTP {response.status_code} redirect from Garmin API ({path})"
+                    )
                 return response
 
             return call_with_retry(

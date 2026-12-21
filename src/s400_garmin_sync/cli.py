@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 
 import requests
 
@@ -25,10 +28,10 @@ from s400_garmin_sync.config import (
 )
 from s400_garmin_sync.garmin_auth import (
     DEFAULT_GARMIN_DOMAIN,
-    GARMIN_SSO_EMBED_URL,
     GarminAuthError,
     complete_ticket_exchange,
     dumps_garmin_tokens,
+    garmin_sso_embed_url,
     validate_garmin_domain,
 )
 from s400_garmin_sync.garmin_client import GARMIN_HTTP_TIMEOUT_SECONDS
@@ -44,21 +47,33 @@ from s400_garmin_sync.xiaomi_client import XiaomiCloudClient
 
 logger = logging.getLogger(__name__)
 
-GARMIN_BROWSER_SSO_URL = (
-    "https://sso.garmin.com/portal/sso/en-US/sign-in"
-    "?clientId=GCM_ANDROID_DARK"
-    "&service=https%3A%2F%2Fmobile.integration.garmin.com%2Fgcm%2Fandroid"
-)
+
+def garmin_browser_sso_url(domain: str = DEFAULT_GARMIN_DOMAIN) -> str:
+    """Return the interactive Garmin browser SSO sign-in URL for the validated domain."""
+    clean_domain = validate_garmin_domain(domain)
+    service = quote(f"https://mobile.integration.{clean_domain}/gcm/android", safe="")
+    return (
+        f"https://sso.{clean_domain}/portal/sso/en-US/sign-in"
+        f"?clientId=GCM_ANDROID_DARK&service={service}"
+    )
+
+
+GARMIN_BROWSER_SSO_URL = garmin_browser_sso_url(DEFAULT_GARMIN_DOMAIN)
 GARMIN_TICKET_PREFIX = "ST-"
+CLIPBOARD_COPY_TIMEOUT_SECONDS = 5
 
 
-def extract_garmin_ticket_and_login_url(raw_input: str) -> tuple[str, str]:
+def extract_garmin_ticket_and_login_url(
+    raw_input: str,
+    *,
+    domain: str = DEFAULT_GARMIN_DOMAIN,
+) -> tuple[str, str]:
     """Extract a one-time Garmin SSO ticket (ST-...) and matching login-url.
 
     When a full redirect URL (e.g. https://mobile.integration.garmin.com/gcm/android?ticket=ST-...)
     is supplied, login-url is derived as ``scheme://netloc/path`` without query or fragment.
     When only a bare ``ST-...`` ticket is supplied, login-url defaults to
-    ``https://sso.garmin.com/sso/embed``.
+    ``https://sso.<domain>/sso/embed``.
     """
     cleaned = raw_input.strip()
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
@@ -67,7 +82,7 @@ def extract_garmin_ticket_and_login_url(raw_input: str) -> tuple[str, str]:
         raise ValueError("Garmin ticket input cannot be empty")
 
     candidate = cleaned
-    login_url = GARMIN_SSO_EMBED_URL
+    login_url = garmin_sso_embed_url(domain)
     if "ticket=" in cleaned:
         parsed = urlsplit(cleaned)
         query_source = parsed.query if parsed.query else cleaned.lstrip("?")
@@ -105,7 +120,7 @@ def complete_ticket_login(
 ) -> str:
     """Exchange a one-time browser ST-... ticket and return serialized Garmin tokens."""
     register_runtime_secret(ticket_input, emit_ci_mask=False)
-    ticket, login_url = extract_garmin_ticket_and_login_url(ticket_input)
+    ticket, login_url = extract_garmin_ticket_and_login_url(ticket_input, domain=domain)
     register_runtime_secret(ticket, emit_ci_mask=False)
 
     oauth1_token, oauth2_token = complete_ticket_exchange(
@@ -125,27 +140,75 @@ def _try_copy_to_clipboard(text: str) -> bool:
     """Best-effort clipboard copy without requiring third-party packages."""
     commands: list[list[str]] = []
     if sys.platform == "win32":
-        commands.append(["clip"])
+        system_root = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+        clip_path = Path(system_root) / "System32" / "clip.exe"
+        if clip_path.is_absolute() and clip_path.is_file():
+            commands.append([str(clip_path)])
     elif sys.platform == "darwin":
         commands.append(["pbcopy"])
     else:
         commands.extend([["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-b"]])
 
     for cmd in commands:
-        if shutil.which(cmd[0]) is None:
-            continue
+        executable = cmd[0]
+        if os.path.isabs(executable):
+            resolved_cmd = cmd
+        else:
+            resolved = shutil.which(executable)
+            if resolved is None:
+                continue
+            resolved_cmd = [resolved, *cmd[1:]]
         try:
             subprocess.run(
-                cmd,
+                resolved_cmd,
                 input=text.encode("utf-8"),
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=CLIPBOARD_COPY_TIMEOUT_SECONDS,
             )
             return True
         except Exception:
             continue
     return False
+
+
+def _write_private_json_atomic(target: Path, payload: object) -> None:
+    """Atomically write JSON with 0600 permissions on POSIX, refusing symlinks."""
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"Refusing to write JSON dump to symlink: {target}")
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(f"Refusing to write JSON dump to directory: {target}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{target.stem}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    fd_closed = False
+    try:
+        fchmod = getattr(os, "fchmod", None)
+        if os.name == "posix" and fchmod is not None:
+            fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd_closed = True
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if not fd_closed:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
 
 
 def _format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
@@ -256,12 +319,20 @@ def _cmd_auth_garmin(args: argparse.Namespace) -> int:
         return 1
 
     raw_ticket = (args.ticket or "").strip()
-    if not raw_ticket:
+    if raw_ticket == "-":
+        raw_ticket = sys.stdin.read().strip()
+    elif raw_ticket:
+        logger.warning(
+            "Passing --ticket VALUE on the command line may expose it in shell history "
+            "and process listings; prefer the interactive prompt or '--ticket -' via stdin."
+        )
+    else:
+        sso_url = garmin_browser_sso_url(validated_domain)
         print(
             "Open the following URL in a fresh Incognito/Private browser window, "
             "sign in to Garmin Connect, and copy the FULL redirect URL containing "
             "'?ticket=ST-...' (required so login-url matches the SSO service URL):\n"
-            f"  {GARMIN_BROWSER_SSO_URL}\n"
+            f"  {sso_url}\n"
         )
         raw_ticket = input("Full redirect URL (or bare ST-... for sso/embed): ").strip()
 
@@ -283,7 +354,9 @@ def _cmd_auth_garmin(args: argparse.Namespace) -> int:
     if not args.stdout and _try_copy_to_clipboard(dumped):
         print(
             "Garmin token string copied to clipboard (no files written to disk). "
-            "Paste it into GARMIN_TOKENS_USER1 or GARMIN_TOKENS_USER2, then clear your clipboard."
+            "Paste it into GARMIN_TOKENS_USER1 or GARMIN_TOKENS_USER2, then clear your "
+            "clipboard (and clipboard history/sync if enabled, e.g. Win+V; use --stdout to "
+            "avoid the clipboard)."
         )
         return 0
 
@@ -323,20 +396,22 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
     print(_render_measurements_table(result.measurements))
 
     if args.dump_json:
-        dump_path = Path(args.dump_json).expanduser().resolve()
+        raw_dump_path = Path(args.dump_json).expanduser()
+        if raw_dump_path.name in ("", ".", ".."):
+            logger.error("Invalid --dump-json target path: %s", args.dump_json)
+            return 2
+        dump_path = raw_dump_path.parent.resolve() / raw_dump_path.name
         cwd = Path.cwd().resolve()
         if dump_path.is_relative_to(cwd):
             logger.warning(
                 "Dump path %s is inside the working directory; keep personal dumps outside git",
                 dump_path,
             )
-        dump_path.parent.mkdir(parents=True, exist_ok=True)
-        dump_path.write_text(
-            json.dumps(list(result.raw_items), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        if os.name == "posix":
-            os.chmod(dump_path, 0o600)
+        try:
+            _write_private_json_atomic(dump_path, list(result.raw_items))
+        except OSError as exc:
+            logger.error("Failed to save JSON dump to %s: %s", dump_path, exc)
+            return 1
         print(f"\nRaw JSON dump saved to: {dump_path}")
 
     return 0
@@ -377,7 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     auth_parser = subparsers.add_parser(
         "auth-garmin",
-        help="Exchange a browser Garmin SSO ticket (--ticket) for serialized Garmin tokens.",
+        help="Exchange a browser Garmin SSO ticket interactively for serialized Garmin tokens.",
     )
     auth_parser.add_argument(
         "--domain",
@@ -390,8 +465,8 @@ def build_parser() -> argparse.ArgumentParser:
         const="",
         default=None,
         help=(
-            "One-time browser ST-... ticket or full redirect URL "
-            "(omit value to prompt interactively)."
+            "One-time browser ST-... ticket or full redirect URL. Prefer omitting VALUE "
+            "to prompt interactively or pass '-' to read from stdin (avoids shell history/ps)."
         ),
     )
     auth_parser.add_argument(

@@ -102,7 +102,12 @@ class _FakeSession:
     def get(self, url: str, **kwargs: Any) -> requests.Response:
         if url == garmin_auth.OAUTH_CONSUMER_URL:
             self.consumer_fetches += 1
-            return _json_response({"consumer_key": "CK", "consumer_secret": "CS"})
+            return _json_response(
+                {
+                    "consumer_key": "SYNTH_CONSUMER_KEY_1234",
+                    "consumer_secret": "SYNTH_CONSUMER_SECRET_5678",
+                }
+            )
         raise AssertionError(f"Unexpected GET URL: {url}")
 
     def post(self, url: str, **kwargs: Any) -> requests.Response:
@@ -178,6 +183,7 @@ def test_garmin_client_date_buffer_timestamp_ms_and_409_conflict(
     method, url, kwargs = fake_session.request_calls[0]
     assert method == "GET"
     assert url == "https://connectapi.garmin.com/weight-service/weight/range/2026-03-07/2026-03-16"
+    assert kwargs["allow_redirects"] is False
     assert kwargs["params"] == {"includeAll": "true"}
     assert kwargs["headers"]["Authorization"] == "Bearer VALID_ACCESS_P1"
 
@@ -419,10 +425,17 @@ def test_token_cache_writes_only_when_token_refreshed_and_omits_oauth1_secrets(
     assert "O1_REFRESH" not in raw_saved_text
     assert "S1_REFRESH_SECRET" not in raw_saved_text
     assert "MFA_SECRET_TOKEN" not in raw_saved_text
+    assert "REFRESHED_REFRESH_TOKEN" not in raw_saved_text
 
     saved = json.loads(raw_saved_text)
     assert saved["version"] == garmin_auth.TOKEN_CACHE_SCHEMA_VERSION
     assert saved["oauth1_token_sha256"] == garmin_auth._hash_oauth1_token("O1_REFRESH")
+    assert set(saved["oauth2_token"].keys()) == {
+        "token_type",
+        "access_token",
+        "expires_in",
+        "expires_at",
+    }
     assert saved["oauth2_token"]["access_token"] == "REFRESHED_ACCESS_TOKEN"
     assert saved["oauth2_token"]["expires_at"] == int(BASE_NOW) + 3600
     if os.name == "posix":
@@ -1001,3 +1014,126 @@ def test_load_app_config_reads_cache_dir_and_collects_consumer_secret(tmp_path: 
     assert "LOCAL_CONS_SECRET" in secrets
     assert "TOK_U1" in secrets
     assert "PASS_TOK" in secrets
+
+
+def test_token_cache_rejects_symlinks_oversized_files_and_warns_permissive_posix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    cache_file = garmin_auth.resolve_token_cache_path(tmp_path, "person_1")
+
+    # 1) Oversized file (> 65_536 bytes) must be ignored
+    cache_file.write_text("x" * (garmin_auth.MAX_TOKEN_CACHE_FILE_BYTES + 10), encoding="utf-8")
+    assert (
+        garmin_auth.load_cached_oauth2_token(
+            cache_file,
+            expected_oauth1_token="O1",
+            current_oauth2_token=None,
+        )
+        is None
+    )
+    assert "oversized Garmin token cache file" in caplog.text
+
+    # 2) Valid file with overly permissive POSIX mode logs warning but still loads
+    caplog.clear()
+    payload = _make_v2_cache_payload(
+        oauth_token="O1",
+        access_token="FRESH_CACHED",
+        expires_at=int(BASE_NOW) + 7200,
+    )
+    cache_file.write_text(json.dumps(payload), encoding="utf-8")
+    real_lstat = os.lstat
+    cache_file_str = os.fspath(cache_file)
+
+    def _permissive_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) != cache_file_str:
+            return st
+        return os.stat_result(
+            (
+                stat.S_IFREG | 0o644,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                st.st_uid,
+                st.st_gid,
+                st.st_size,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(garmin_auth.os, "name", "posix")
+    monkeypatch.setattr(garmin_auth.os, "lstat", _permissive_lstat)
+    loaded = garmin_auth.load_cached_oauth2_token(
+        cache_file,
+        expected_oauth1_token="O1",
+        current_oauth2_token={"access_token": "OLD", "expires_at": int(BASE_NOW) - 10},
+    )
+    assert loaded is not None
+    assert loaded["access_token"] == "FRESH_CACHED"
+    assert "overly permissive mode 0644" in caplog.text
+
+    # 3) Symlink must be rejected via lstat
+    caplog.clear()
+    symlink_stat = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+    def _symlink_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) == cache_file_str:
+            return symlink_stat
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(garmin_auth.os, "lstat", _symlink_lstat)
+    assert (
+        garmin_auth.load_cached_oauth2_token(
+            cache_file,
+            expected_oauth1_token="O1",
+            current_oauth2_token=None,
+        )
+        is None
+    )
+    assert "Ignoring symlink Garmin token cache file" in caplog.text
+
+
+def test_resolve_token_cache_path_truncates_long_aliases_without_collisions(
+    tmp_path: Path,
+) -> None:
+    prefix = "a" * 200
+    path_a = garmin_auth.resolve_token_cache_path(tmp_path, prefix + "_one")
+    path_b = garmin_auth.resolve_token_cache_path(tmp_path, prefix + "_two")
+    assert path_a != path_b
+    assert len(path_a.name) <= garmin_auth.MAX_TOKEN_CACHE_ALIAS_LEN + 1 + 8 + 5
+    assert len(path_b.name) <= garmin_auth.MAX_TOKEN_CACHE_ALIAS_LEN + 1 + 8 + 5
+
+
+def test_garmin_client_upload_fit_rejects_redirect_instead_of_returning_true() -> None:
+    from s400_garmin_sync.garmin_client import GarminClientError
+
+    fake_session = _FakeSession(
+        upload_responses=[_json_response({}, status_code=302)],
+    )
+    client = GarminClient(
+        _make_tokens_dump(access_token="VALID_ACCESS", expires_at=int(BASE_NOW) + 3600),
+        alias="person_1",
+        session=fake_session,  # type: ignore[arg-type]
+        token_cache_dir=None,
+        sleep_fn=lambda _: None,
+        time_fn=lambda: BASE_NOW,
+    )
+
+    with pytest.raises(GarminClientError, match="HTTP 302 redirect"):
+        client.upload_fit(b"FAKE_FIT_BYTES")
+    assert fake_session.request_calls[0][2]["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [float("inf"), float("-inf"), float("nan"), "Infinity", "NaN", 10**20, "1e300"],
+)
+def test_normalize_garmin_timestamp_handles_non_finite_and_overflow_values(bad_ts: Any) -> None:
+    from s400_garmin_sync.garmin_client import _normalize_garmin_timestamp
+
+    assert _normalize_garmin_timestamp(bad_ts) is None

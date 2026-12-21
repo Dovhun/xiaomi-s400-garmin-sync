@@ -37,6 +37,8 @@ htmlcov/
 .env.*
 !.env.example
 profiles.json
+profiles.*.json
+!profiles.example.json
 *.fit
 *token*
 *dump*.json

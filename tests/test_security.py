@@ -144,7 +144,7 @@ def test_secret_masking_redacts_url_encoded_secrets_and_expanded_keys() -> None:
 
     text = (
         "Failed GET https://connectapi.garmin.com/oauth-service/oauth/preauthorized"
-        "?ticket=ST-555-SECRET&clientSign=SIG%2BVAL%3D "
+        "?ticket=ST-555-SECRET&clientSign=SIG%2BVAL%3D&oauth_signature=OAUTH_SIG_SECRET "
         "raw=SYNTH+PASS/TOKEN=ABC== "
         "encoded=SYNTH%2BPASS%2FTOKEN%3DABC%3D%3D "
         "mfa_token=MFA_SECRET_999 consumer_secret=CONS_SECRET_888"
@@ -156,8 +156,30 @@ def test_secret_masking_redacts_url_encoded_secrets_and_expanded_keys() -> None:
         "SYNTH%2BPASS%2FTOKEN%3DABC%3D%3D",
         "ST-555-SECRET",
         "SIG%2BVAL%3D",
+        "OAUTH_SIG_SECRET",
         "MFA_SECRET_999",
         "CONS_SECRET_888",
     ):
         assert forbidden not in masked
     assert REDACTED in masked
+
+
+def test_register_secret_emits_ci_mask_for_stripped_and_encoded_forms(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    mask_filter = SecretMaskingFilter()
+
+    mask_filter.register_secret("  SYNTH+TOK/1=  ", emit_ci_mask=True)
+    out = capsys.readouterr().out
+    assert "::add-mask::SYNTH+TOK/1=" in out
+    assert "::add-mask::SYNTH%2BTOK%2F1%3D" in out
+
+    # Both padded and stripped forms are redacted in text
+    assert "SYNTH+TOK/1=" not in mask_filter.mask_text("leaked=SYNTH+TOK/1=")
+    assert "SYNTH%2BTOK%2F1%3D" not in mask_filter.mask_text("url=SYNTH%2BTOK%2F1%3D")
+
+    # Multiline secret must NOT emit ::add-mask:: (neither raw nor encoded)
+    mask_filter.register_secret('[\n  {"alias": "person_1"}\n]', emit_ci_mask=True)
+    assert capsys.readouterr().out == ""

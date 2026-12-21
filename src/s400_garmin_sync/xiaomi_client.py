@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import requests
 
-from s400_garmin_sync.config import XiaomiConfig
+from s400_garmin_sync.config import SUPPORTED_XIAOMI_REGIONS, XiaomiConfig
 from s400_garmin_sync.http_utils import (
     DEFAULT_HTTP_TIMEOUT,
     request_with_retry,
@@ -158,11 +158,31 @@ def append_client_sign(location: str, nonce: str | int | None, ssecurity_b64: st
 
 
 def xiaomi_home_base_url(region: str) -> str:
-    """Return the Xiaomi Home Cloud API base URL for the given region."""
+    """Return the Xiaomi Home Cloud API base URL for the given validated region."""
+    if not isinstance(region, str):
+        raise XiaomiAPIError(f"Unsupported Xiaomi region type: {type(region).__name__}")
     normalized = region.strip().lower()
-    if normalized in ("", "cn"):
+    if not normalized:
+        normalized = "cn"
+    if normalized not in SUPPORTED_XIAOMI_REGIONS:
+        supported = ", ".join(sorted(SUPPORTED_XIAOMI_REGIONS))
+        raise XiaomiAPIError(f"Unsupported Xiaomi region: {normalized!r}. Supported: {supported}")
+    if normalized == "cn":
         return "https://api.io.mi.com/app"
     return f"https://{normalized}.api.io.mi.com/app"
+
+
+MIN_HEURISTIC_COOKIE_SECRET_LEN = 8
+
+
+def _should_mask_cookie(name: str, value: str) -> bool:
+    """Return True if a Xiaomi session cookie value should be registered for log masking."""
+    lower = name.strip().lower()
+    if lower in ("servicetoken", "passtoken", "ssecurity") or lower.endswith(("_slh", "_ph")):
+        return True
+    if any(marker in lower for marker in ("token", "secret", "auth", "session")):
+        return len(value.strip()) >= MIN_HEURISTIC_COOKIE_SECRET_LEN
+    return False
 
 
 def _parse_optional_float(raw: Any) -> float | None:
@@ -213,7 +233,10 @@ def _parse_timestamp_ms(raw: Any) -> datetime | None:
         return None
     # Values >= 10^11 are milliseconds; smaller positive values are seconds.
     seconds = numeric / 1000.0 if numeric >= 100_000_000_000 else float(numeric)
-    return datetime.fromtimestamp(seconds, tz=UTC)
+    try:
+        return datetime.fromtimestamp(seconds, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def parse_ms104_item(
@@ -326,6 +349,7 @@ class XiaomiCloudClient:
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._config = config
+        self._base_url = xiaomi_home_base_url(config.region)
         self._model = model
         self._owns_session = session is None
         self._session = session if session is not None else requests.Session()
@@ -367,6 +391,7 @@ class XiaomiCloudClient:
             headers=login_headers,
             timeout=self._timeout,
             sleep_fn=self._sleep_fn,
+            allow_redirects=False,
         )
         if response.status_code != 200:
             raise XiaomiAuthError(f"Xiaomi serviceLogin failed with HTTP {response.status_code}")
@@ -379,6 +404,8 @@ class XiaomiCloudClient:
             login_data = json.loads(body_text[len(LOGIN_RESPONSE_PREFIX) :])
         except json.JSONDecodeError as exc:
             raise XiaomiAuthError("Invalid JSON returned by Xiaomi serviceLogin") from exc
+        if not isinstance(login_data, dict):
+            raise XiaomiAuthError("Unexpected Xiaomi serviceLogin JSON format")
 
         ssecurity_b64 = login_data.get("ssecurity")
         location = login_data.get("location")
@@ -424,6 +451,9 @@ class XiaomiCloudClient:
             raise XiaomiAuthError("Xiaomi serviceToken cookie missing from login exchange")
 
         register_runtime_secret(service_token)
+        for cookie_name, cookie_val in cookies_map.items():
+            if cookie_name != "serviceToken" and _should_mask_cookie(cookie_name, cookie_val):
+                register_runtime_secret(cookie_val)
         cookie_header = "; ".join(f"{k}={v}" for k, v in cookies_map.items())
         register_runtime_secret(cookie_header)
 
@@ -476,7 +506,6 @@ class XiaomiCloudClient:
         if self._ssecurity is None or not self._cookies_header:
             raise XiaomiAuthError("Xiaomi Cloud client is not authenticated")
 
-        base_url = xiaomi_home_base_url(self._config.region)
         params_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
         nonce = generate_nonce()
@@ -507,11 +536,12 @@ class XiaomiCloudClient:
         response = request_with_retry(
             self._session,
             "POST",
-            f"{base_url}{api_path}",
+            f"{self._base_url}{api_path}",
             data=encrypted_form,
             headers=headers,
             timeout=self._timeout,
             sleep_fn=self._sleep_fn,
+            allow_redirects=False,
         )
         if response.status_code != 200:
             raise XiaomiAPIError(f"Xiaomi API {api_path} returned HTTP {response.status_code}")
@@ -522,6 +552,11 @@ class XiaomiCloudClient:
             decoded = json.loads(plaintext.decode("utf-8"))
         except Exception as exc:
             raise XiaomiAPIError(f"Failed to decrypt/decode response from {api_path}") from exc
+
+        if not isinstance(decoded, dict):
+            raise XiaomiAPIError(
+                f"Unexpected response payload format from {api_path} (expected JSON object)"
+            )
 
         code = decoded.get("code")
         if code != 0:

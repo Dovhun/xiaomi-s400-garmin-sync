@@ -30,6 +30,7 @@ _SENSITIVE_TOKEN_KEYS = (
     "ssecurity",
     "oauth_token_secret",
     "oauth_token",
+    "oauth_signature",
     "mfa_token",
     "access_token",
     "refresh_token",
@@ -103,18 +104,45 @@ class SecretMaskingFilter(logging.Filter):
         self.register_secrets(initial_secrets, emit_ci_mask=False)
 
     def register_secret(self, value: str | None, *, emit_ci_mask: bool = True) -> None:
-        """Register a literal secret value (and its URL-encoded form) to redact from logs."""
-        if not value or not value.strip():
+        """Register a literal secret value (plus stripped and URL-encoded forms) to redact."""
+        if not value:
             return
-        if len(value) < MIN_LITERAL_SECRET_LEN:
+        stripped = value.strip()
+        if len(stripped) < MIN_LITERAL_SECRET_LEN:
             return
-        encoded = quote(value, safe="")
+
+        base_forms: list[str] = [value]
+        if stripped != value:
+            base_forms.append(stripped)
+
+        forms_to_register: list[str] = []
+        ci_mask_candidates: list[str] = []
+        seen: set[str] = set()
+        seen_ci: set[str] = set()
+
+        for form in base_forms:
+            if form not in seen and len(form) >= MIN_LITERAL_SECRET_LEN:
+                seen.add(form)
+                forms_to_register.append(form)
+            is_single_line = "\n" not in form and "\r" not in form
+            if is_single_line and form not in seen_ci:
+                seen_ci.add(form)
+                ci_mask_candidates.append(form)
+
+            encoded = quote(form, safe="")
+            if encoded != form and len(encoded) >= MIN_LITERAL_SECRET_LEN:
+                if encoded not in seen:
+                    seen.add(encoded)
+                    forms_to_register.append(encoded)
+                if is_single_line and encoded not in seen_ci:
+                    seen_ci.add(encoded)
+                    ci_mask_candidates.append(encoded)
+
         with self._lock:
-            self._secrets.add(value)
-            if encoded != value and len(encoded) >= MIN_LITERAL_SECRET_LEN:
-                self._secrets.add(encoded)
+            self._secrets.update(forms_to_register)
         if emit_ci_mask:
-            mask_in_ci(value)
+            for item in ci_mask_candidates:
+                mask_in_ci(item)
 
     def register_secrets(
         self,

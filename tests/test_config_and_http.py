@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
 import pytest
 import requests
 
+from s400_garmin_sync import config as config_mod
 from s400_garmin_sync.config import (
     ConfigError,
+    collect_env_secrets,
     load_profiles,
     load_xiaomi_config,
     parse_profiles_json,
@@ -162,6 +167,81 @@ def test_load_profiles_reads_file_and_errors_when_missing(tmp_path: Path) -> Non
     assert loaded[0].alias == "person_1"
     assert loaded[0].weight_min_kg == 60.0
     assert loaded[0].weight_max_kg == 95.0
+
+
+def test_load_local_dotenv_does_not_traverse_parent_directories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent_env = tmp_path / ".env"
+    parent_env.write_text(
+        "XIAOMI_USER_ID=999999\nXIAOMI_PASS_TOKEN=PARENT_SECRET\n", encoding="utf-8"
+    )
+    child_dir = tmp_path / "subdir"
+    child_dir.mkdir()
+
+    monkeypatch.chdir(child_dir)
+    monkeypatch.delenv("XIAOMI_USER_ID", raising=False)
+    monkeypatch.delenv("XIAOMI_PASS_TOKEN", raising=False)
+
+    with pytest.raises(ConfigError, match="XIAOMI_USER_ID"):
+        load_xiaomi_config(env=None, load_env_file=True)
+
+
+def test_config_warns_on_permissive_posix_permissions_and_strips_env_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    profiles_file = tmp_path / "profiles.json"
+    profiles_file.write_text(
+        json.dumps(
+            [{"alias": "u1", "xiaomi_member_id": "1", "garmin_tokens_env": "GARMIN_TOKENS_U1"}]
+        ),
+        encoding="utf-8",
+    )
+
+    real_stat = os.stat
+    profiles_file_str = os.fspath(profiles_file)
+
+    def _permissive_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real_stat(path, *args, **kwargs)
+        if os.fspath(path) != profiles_file_str:
+            return st
+        return os.stat_result(
+            (
+                stat.S_IFREG | 0o644,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                st.st_uid,
+                st.st_gid,
+                st.st_size,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(config_mod.os, "name", "posix")
+    monkeypatch.setattr(config_mod.os, "stat", _permissive_stat)
+    loaded = load_profiles({"PROFILES_FILE": str(profiles_file)})
+    assert len(loaded) == 1
+    assert "(0644)" in caplog.text
+    assert "chmod 600" in caplog.text
+
+    secrets = collect_env_secrets(
+        {
+            "XIAOMI_PASS_TOKEN": "  PADDED_PASS_SECRET  ",
+            "GARMIN_TOKENS_U1": "  PADDED_GARMIN_TOK  ",
+        },
+        loaded,
+    )
+    assert "PADDED_PASS_SECRET" in secrets
+    assert "  PADDED_PASS_SECRET  " in secrets
+    assert "PADDED_GARMIN_TOK" in secrets
+    assert "  PADDED_GARMIN_TOK  " in secrets
 
 
 # --- http_utils.py tests ---

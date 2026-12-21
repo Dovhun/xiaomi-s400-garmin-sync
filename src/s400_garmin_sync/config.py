@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +19,8 @@ from s400_garmin_sync.garmin_auth import (
     GARMIN_TOKEN_CACHE_ENV,
 )
 from s400_garmin_sync.models import MuscleMassField, UserProfile, normalize_member_id
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_XIAOMI_REGIONS: frozenset[str] = frozenset({"cn", "de", "i2", "ru", "sg", "us"})
 SUPPORTED_MUSCLE_MASS_FIELDS: frozenset[str] = frozenset({"smm", "slm"})
@@ -188,6 +192,32 @@ def parse_profiles_json(
     return tuple(profiles)
 
 
+def _warn_if_insecure_permissions(path: Path, *, label: str) -> None:
+    """Warn on POSIX if a sensitive config file is accessible by group or others."""
+    if os.name != "posix":
+        return
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o077) != 0:
+        logger.warning(
+            "%s (%s) has overly permissive permissions (%04o); restrict with `chmod 600 %s`",
+            label,
+            path,
+            stat.S_IMODE(st.st_mode),
+            path,
+        )
+
+
+def _load_local_dotenv() -> None:
+    """Load .env strictly from the current working directory without traversing parents."""
+    dotenv_path = Path.cwd() / ".env"
+    if dotenv_path.is_file():
+        _warn_if_insecure_permissions(dotenv_path, label=".env")
+    load_dotenv(dotenv_path=dotenv_path, override=False)
+
+
 def load_profiles(env: Mapping[str, str]) -> tuple[UserProfile, ...]:
     """Load user profiles from PROFILES_JSON (priority) or PROFILES_FILE."""
     profiles_json = env.get("PROFILES_JSON", "").strip()
@@ -201,6 +231,8 @@ def load_profiles(env: Mapping[str, str]) -> tuple[UserProfile, ...]:
             f"Profiles configuration not found: neither PROFILES_JSON is set nor "
             f"PROFILES_FILE ({profiles_path}) exists"
         )
+
+    _warn_if_insecure_permissions(profiles_path, label="PROFILES_FILE")
 
     try:
         file_content = profiles_path.read_text(encoding="utf-8")
@@ -218,7 +250,7 @@ def load_xiaomi_config(
     """Load and validate Xiaomi Cloud configuration without requiring profiles."""
     if env is None:
         if load_env_file:
-            load_dotenv(override=False)
+            _load_local_dotenv()
         env = os.environ
 
     return XiaomiConfig(
@@ -238,7 +270,7 @@ def load_app_config(
     """Load and fail-fast validate complete sync configuration."""
     if env is None:
         if load_env_file:
-            load_dotenv(override=False)
+            _load_local_dotenv()
         env = os.environ
 
     xiaomi_cfg = load_xiaomi_config(env, load_env_file=False)
@@ -252,6 +284,17 @@ def load_app_config(
     )
 
 
+def _append_env_secret(secrets: list[str], raw: str | None) -> None:
+    if not raw:
+        return
+    stripped = raw.strip()
+    if not stripped:
+        return
+    secrets.append(stripped)
+    if raw != stripped:
+        secrets.append(raw)
+
+
 def collect_env_secrets(
     env: Mapping[str, str],
     profiles: tuple[UserProfile, ...] = (),
@@ -259,11 +302,7 @@ def collect_env_secrets(
     """Collect sensitive values from environment variables for log redaction."""
     secrets: list[str] = []
     for key in ("XIAOMI_PASS_TOKEN", "PROFILES_JSON", GARMIN_OAUTH_CONSUMER_SECRET_ENV):
-        val = env.get(key)
-        if val:
-            secrets.append(val)
+        _append_env_secret(secrets, env.get(key))
     for profile in profiles:
-        token_val = env.get(profile.garmin_tokens_env)
-        if token_val:
-            secrets.append(token_val)
+        _append_env_secret(secrets, env.get(profile.garmin_tokens_env))
     return secrets

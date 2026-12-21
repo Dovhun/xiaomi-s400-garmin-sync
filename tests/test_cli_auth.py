@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -477,3 +478,147 @@ def test_cli_fetch_and_sync_reject_days_above_max(monkeypatch: pytest.MonkeyPatc
 
     assert cli.main(["fetch", "--days", "366"]) == 2
     assert cli.main(["sync", "--days", "366"]) == 2
+
+
+def test_cli_fetch_renders_tables_writes_0600_dump_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import stat
+    from datetime import UTC, datetime
+
+    from s400_garmin_sync.config import ConfigError, XiaomiConfig
+    from s400_garmin_sync.models import ScaleMeasurement, XiaomiMember
+    from s400_garmin_sync.xiaomi_client import XiaomiFetchResult
+
+    # ConfigError -> exit 2
+    monkeypatch.setattr(
+        cli, "load_xiaomi_config", lambda: (_ for _ in ()).throw(ConfigError("bad"))
+    )
+    assert cli.main(["fetch"]) == 2
+
+    xiaomi_cfg = XiaomiConfig(user_id="123", pass_token="SYNTH_PASS", region="de", lookback_days=7)
+    monkeypatch.setattr(cli, "load_xiaomi_config", lambda: xiaomi_cfg)
+
+    class _FakeXiaomiClient:
+        def __init__(self, _cfg: XiaomiConfig) -> None:
+            self.closed = False
+
+        def __enter__(self) -> _FakeXiaomiClient:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.closed = True
+
+        def fetch_data(
+            self,
+            *,
+            lookback_days: int | None = None,
+            include_account_list: bool = True,
+        ) -> XiaomiFetchResult:
+            assert lookback_days == 3
+            assert include_account_list is True
+            return XiaomiFetchResult(
+                members=(XiaomiMember(member_id="1001", name="Alice"),),
+                measurements=(
+                    ScaleMeasurement(
+                        timestamp_utc=datetime(2026, 3, 15, 7, 30, 0, tzinfo=UTC),
+                        member_id="1001",
+                        member_name="Alice",
+                        weight_kg=62.5,
+                        bmi=21.4,
+                    ),
+                ),
+                raw_items=({"accountId": 1001, "weight": 62.5},),
+            )
+
+    monkeypatch.setattr(cli, "XiaomiCloudClient", _FakeXiaomiClient)
+    dump_file = tmp_path / "dump.json"
+
+    exit_code = cli.main(["fetch", "--days", "3", "--dump-json", str(dump_file)])
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "Alice" in captured.out
+    assert "62.50" in captured.out
+    assert dump_file.is_file()
+    assert json.loads(dump_file.read_text(encoding="utf-8")) == [
+        {"accountId": 1001, "weight": 62.5}
+    ]
+    if os.name == "posix":
+        assert stat.S_IMODE(dump_file.stat().st_mode) == 0o600
+
+    # Runtime error during fetch -> exit 1
+    class _FailingXiaomiClient(_FakeXiaomiClient):
+        def fetch_data(self, **kwargs: Any) -> XiaomiFetchResult:
+            raise RuntimeError("network down")
+
+    monkeypatch.setattr(cli, "XiaomiCloudClient", _FailingXiaomiClient)
+    assert cli.main(["fetch"]) == 1
+
+
+def test_cli_sync_exit_codes_and_flag_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from s400_garmin_sync.config import AppConfig, ConfigError, XiaomiConfig
+    from s400_garmin_sync.models import ProfileSyncResult, SyncSummary, UserProfile
+
+    # ConfigError -> exit 2
+    monkeypatch.setattr(cli, "load_app_config", lambda: (_ for _ in ()).throw(ConfigError("bad")))
+    assert cli.main(["sync"]) == 2
+
+    app_cfg = AppConfig(
+        xiaomi=XiaomiConfig(user_id="123", pass_token="SYNTH_PASS", region="de", lookback_days=7),
+        profiles=(
+            UserProfile(
+                alias="person_1",
+                xiaomi_member_id="1",
+                garmin_tokens_env="GARMIN_TOKENS_USER1",
+            ),
+        ),
+    )
+    monkeypatch.setattr(cli, "load_app_config", lambda: app_cfg)
+
+    seen_calls: list[tuple[bool, int]] = []
+
+    def fake_run_sync(
+        cfg: AppConfig, *, dry_run: bool = False, days: int | None = None
+    ) -> SyncSummary:
+        assert cfg is app_cfg
+        seen_calls.append((dry_run, days or 0))
+        return SyncSummary(
+            total_fetched=2,
+            routed_total=2,
+            unmatched_count=0,
+            ambiguous_count=0,
+            results=(ProfileSyncResult(alias="person_1", matched=2, skipped_dry_run=2),),
+        )
+
+    monkeypatch.setattr(cli, "run_sync", fake_run_sync)
+    assert cli.main(["sync", "--dry-run", "--days", "5"]) == 0
+    assert seen_calls == [(True, 5)]
+    assert "DRY-RUN" in capsys.readouterr().out
+
+    # Profile error -> exit 1
+    monkeypatch.setattr(
+        cli,
+        "run_sync",
+        lambda *_a, **_kw: SyncSummary(
+            total_fetched=1,
+            routed_total=1,
+            unmatched_count=0,
+            ambiguous_count=0,
+            results=(ProfileSyncResult(alias="person_1", matched=1, error="HTTP 401"),),
+        ),
+    )
+    assert cli.main(["sync"]) == 1
+
+    # Pre-profile crash -> exit 1
+    monkeypatch.setattr(
+        cli,
+        "run_sync",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("xiaomi auth failed")),
+    )
+    assert cli.main(["sync"]) == 1

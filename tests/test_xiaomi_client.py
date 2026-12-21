@@ -436,3 +436,87 @@ def test_xiaomi_client_closes_only_owned_session(monkeypatch: pytest.MonkeyPatch
     with XiaomiCloudClient(cfg):
         pass
     owned_session.close.assert_called_once()
+
+
+def test_xiaomi_cn_region_fetch_data_and_optional_account_list() -> None:
+    ssecurity_raw = b"synthetic-ssecurity-key-16b!"
+    ssecurity_b64 = base64.b64encode(ssecurity_raw).decode("ascii")
+    now_utc = datetime(2026, 3, 15, 12, 0, 0, tzinfo=UTC)
+    ts_ms = int(datetime(2026, 3, 15, 7, 0, 0, tzinfo=UTC).timestamp() * 1000)
+
+    seen_endpoints: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_request(method: str, url: str, **kwargs: Any) -> requests.Response:
+        if "serviceLogin" in url:
+            body = LOGIN_RESPONSE_PREFIX + json.dumps(
+                {
+                    "code": 0,
+                    "userId": 87654321,
+                    "ssecurity": ssecurity_b64,
+                    "nonce": 123456,
+                    "location": "https://sts.api.io.mi.com/sts?ticket=0",
+                }
+            )
+            return _make_response(200, text=body)
+        if "sts.api.io.mi.com/sts" in url:
+            return _make_response(200, text="ok", cookies={"serviceToken": "SYNTH_CN_ST"})
+
+        form_data = kwargs["data"]
+        nonce = base64.b64decode(form_data["_nonce"])
+        signed_nonce = generate_signed_nonce(ssecurity_raw, nonce)
+        req_json = json.loads(
+            rc4_crypt(signed_nonce, base64.b64decode(form_data["data"])).decode("utf-8")
+        )
+        seen_endpoints.append((url, req_json))
+
+        if url == "https://api.io.mi.com/app/eco/scale/getData":
+            assert isinstance(req_json["uid"], int)
+            assert req_json["uid"] == 87654321
+            assert "param" in req_json
+            assert "beginTime" in req_json["param"]
+            assert "endTime" in req_json["param"]
+            items = [
+                {
+                    "accountId": 5001,
+                    "createTime": ts_ms,
+                    "fromSource": 1,
+                    "data": json.dumps({"weight": 70.2, "bmi": 22.1}),
+                }
+            ]
+            plaintext = json.dumps({"code": 0, "message": "ok", "result": items}).encode()
+            return _make_response(200, content=base64.b64encode(rc4_crypt(signed_nonce, plaintext)))
+
+        if url == "https://api.io.mi.com/app/eco/scale/account/list":
+            assert req_json["uid"] == 87654321
+            accounts = [{"accountId": 5001, "name": "CN Member"}]
+            plaintext = json.dumps({"code": 0, "message": "ok", "result": accounts}).encode()
+            return _make_response(200, content=base64.b64encode(rc4_crypt(signed_nonce, plaintext)))
+
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    session = MagicMock(spec=requests.Session)
+    session.request.side_effect = fake_request
+
+    cfg = XiaomiConfig(user_id="87654321", pass_token="SYNTH_PASS", region="cn", lookback_days=7)
+    client = XiaomiCloudClient(cfg, session=session, sleep_fn=lambda _: None)
+    result = client.fetch_data(now_utc=now_utc, include_account_list=True)
+
+    assert len(result.measurements) == 1
+    assert result.measurements[0].weight_kg == pytest.approx(70.2)
+    assert len(result.members) == 1
+    assert result.members[0].member_id == "5001"
+    assert result.members[0].name == "CN Member"
+    assert [u for u, _ in seen_endpoints] == [
+        "https://api.io.mi.com/app/eco/scale/getData",
+        "https://api.io.mi.com/app/eco/scale/account/list",
+    ]
+
+
+def test_xiaomi_optional_account_list_returns_empty_on_api_error() -> None:
+    cfg = XiaomiConfig(user_id="12345", pass_token="SYNTH_PASS", region="de", lookback_days=7)
+    client = XiaomiCloudClient(
+        cfg, session=MagicMock(spec=requests.Session), sleep_fn=lambda _: None
+    )
+    client._api_request = MagicMock(side_effect=RuntimeError("endpoint unavailable"))  # type: ignore[method-assign]
+
+    assert client._fetch_account_list_optional() == []

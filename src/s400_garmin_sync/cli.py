@@ -24,13 +24,16 @@ from s400_garmin_sync.config import (
 from s400_garmin_sync.garmin_auth import (
     DEFAULT_GARMIN_DOMAIN,
     GARMIN_SSO_EMBED_URL,
+    GarminAuthError,
     complete_ticket_exchange,
     dumps_garmin_tokens,
+    validate_garmin_domain,
 )
 from s400_garmin_sync.garmin_client import GARMIN_HTTP_TIMEOUT_SECONDS
 from s400_garmin_sync.models import ScaleMeasurement, SyncSummary, XiaomiMember
 from s400_garmin_sync.security import (
     configure_logging,
+    get_active_masking_filter,
     register_garmin_client_secrets,
     register_runtime_secret,
 )
@@ -218,6 +221,7 @@ def _render_measurements_table(measurements: Sequence[ScaleMeasurement]) -> str:
 
 def _render_sync_summary(summary: SyncSummary, *, dry_run: bool) -> str:
     mode = "DRY-RUN" if dry_run else "LIVE"
+    masker = get_active_masking_filter()
     lines = [
         f"Sync Summary ({mode}): fetched={summary.total_fetched}, "
         f"routed={summary.routed_total}, unmatched={summary.unmatched_count}, "
@@ -232,7 +236,7 @@ def _render_sync_summary(summary: SyncSummary, *, dry_run: bool) -> str:
             str(r.uploaded),
             str(r.skipped_duplicate),
             str(r.skipped_dry_run),
-            r.error or "-",
+            masker.mask_text(r.error) if r.error else "-",
         )
         for r in summary.results
     ]
@@ -242,6 +246,12 @@ def _render_sync_summary(summary: SyncSummary, *, dry_run: bool) -> str:
 
 def _cmd_auth_garmin(args: argparse.Namespace) -> int:
     configure_logging()
+
+    try:
+        validated_domain = validate_garmin_domain(args.domain)
+    except GarminAuthError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     raw_ticket = (args.ticket or "").strip()
     if not raw_ticket:
@@ -254,9 +264,9 @@ def _cmd_auth_garmin(args: argparse.Namespace) -> int:
         raw_ticket = input("Full redirect URL (or bare ST-... for sso/embed): ").strip()
 
     try:
-        dumped = complete_ticket_login(raw_ticket, domain=args.domain)
+        dumped = complete_ticket_login(raw_ticket, domain=validated_domain)
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {get_active_masking_filter().mask_text(str(exc))}", file=sys.stderr)
         return 1
     except Exception as exc:
         logger.error("Garmin ticket exchange failed: %s", exc)

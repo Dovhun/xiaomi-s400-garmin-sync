@@ -420,3 +420,38 @@ def test_cli_auth_garmin_without_ticket_flag_prompts_for_sso_ticket(
     token_line = captured.out.strip().splitlines()[-1]
     decoded = json.loads(base64.b64decode(token_line).decode("utf-8"))
     assert decoded[0]["oauth_token"] == "T_PROMPT"
+
+
+def test_cli_auth_garmin_rejects_untrusted_domain(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code = cli.main(["auth-garmin", "--domain", "evil.example/foo#", "--ticket", "ST-123"])
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    assert "Unsupported Garmin domain" in captured.err
+
+
+def test_render_sync_summary_masks_secrets_in_error_column() -> None:
+    from s400_garmin_sync.models import ProfileSyncResult, SyncSummary
+    from s400_garmin_sync.security import register_runtime_secret
+
+    secret_val = "SYNTH_SUMMARY_SECRET_987654"
+    register_runtime_secret(secret_val, emit_ci_mask=False)
+    summary = SyncSummary(
+        total_fetched=1,
+        routed_total=1,
+        unmatched_count=0,
+        ambiguous_count=0,
+        results=(
+            ProfileSyncResult(
+                alias="person_1",
+                matched=1,
+                error=f"HTTPError: failed with {secret_val} and ticket=ST-999-LEAK",
+            ),
+        ),
+    )
+
+    rendered = cli._render_sync_summary(summary, dry_run=False)
+    assert secret_val not in rendered
+    assert "ST-999-LEAK" not in rendered
+    assert "***" in rendered

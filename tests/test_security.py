@@ -136,3 +136,28 @@ def test_configure_logging_suppresses_noisy_http_loggers() -> None:
 
     for lib in NOISY_HTTP_LOGGERS:
         assert logging.getLogger(lib).level >= logging.WARNING
+
+
+def test_secret_masking_redacts_url_encoded_secrets_and_expanded_keys() -> None:
+    raw_secret = "SYNTH+PASS/TOKEN=ABC=="
+    mask_filter = SecretMaskingFilter(initial_secrets=[raw_secret])
+
+    text = (
+        "Failed GET https://connectapi.garmin.com/oauth-service/oauth/preauthorized"
+        "?ticket=ST-555-SECRET&clientSign=SIG%2BVAL%3D "
+        "raw=SYNTH+PASS/TOKEN=ABC== "
+        "encoded=SYNTH%2BPASS%2FTOKEN%3DABC%3D%3D "
+        "mfa_token=MFA_SECRET_999 consumer_secret=CONS_SECRET_888"
+    )
+    masked = mask_filter.mask_text(text)
+
+    for forbidden in (
+        raw_secret,
+        "SYNTH%2BPASS%2FTOKEN%3DABC%3D%3D",
+        "ST-555-SECRET",
+        "SIG%2BVAL%3D",
+        "MFA_SECRET_999",
+        "CONS_SECRET_888",
+    ):
+        assert forbidden not in masked
+    assert REDACTED in masked

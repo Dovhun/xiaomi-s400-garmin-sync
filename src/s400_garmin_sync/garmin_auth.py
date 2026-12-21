@@ -6,6 +6,7 @@ import base64
 import binascii
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -21,14 +22,18 @@ from urllib.parse import parse_qs
 import requests
 from requests_oauthlib import OAuth1
 
+from s400_garmin_sync.security import register_runtime_secret
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_GARMIN_DOMAIN = "garmin.com"
+SUPPORTED_GARMIN_DOMAINS: frozenset[str] = frozenset({"garmin.com", "garmin.cn"})
 GARMIN_USER_AGENT = "com.garmin.android.apps.connectmobile"
 GARMIN_SSO_EMBED_URL = "https://sso.garmin.com/sso/embed"
 OAUTH_CONSUMER_URL = "https://thegarth.s3.amazonaws.com/oauth_consumer.json"
 TOKEN_REFRESH_MARGIN_SECONDS = 60
 GARMIN_TOKEN_CACHE_ENV = "GARMIN_TOKEN_CACHE_DIR"
+TOKEN_CACHE_SCHEMA_VERSION = 2
 
 _SAFE_ALIAS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CONSUMER_CACHE_LOCK = threading.Lock()
@@ -59,6 +64,21 @@ class GarminAuthError(RuntimeError):
     """Raised when Garmin OAuth consumer loading, token parsing, or exchange fails."""
 
 
+def validate_garmin_domain(domain: str | None) -> str:
+    """Validate and normalize a Garmin Connect domain against the supported allowlist."""
+    if domain is None:
+        return DEFAULT_GARMIN_DOMAIN
+    if not isinstance(domain, str):
+        raise GarminAuthError(f"Unsupported Garmin domain type: {type(domain).__name__}")
+    normalized = domain.strip().lower()
+    if not normalized:
+        return DEFAULT_GARMIN_DOMAIN
+    if normalized not in SUPPORTED_GARMIN_DOMAINS:
+        supported = ", ".join(sorted(SUPPORTED_GARMIN_DOMAINS))
+        raise GarminAuthError(f"Unsupported Garmin domain: {normalized!r}. Supported: {supported}")
+    return normalized
+
+
 def clear_oauth_consumer_cache() -> None:
     """Clear the in-process cached OAuth1 consumer key/secret (primarily for tests)."""
     global _CACHED_OAUTH_CONSUMER
@@ -78,8 +98,11 @@ def get_oauth_consumer(
         if _CACHED_OAUTH_CONSUMER is not None:
             return _CACHED_OAUTH_CONSUMER
 
-    http = session if session is not None else requests.Session()
-    response = http.get(OAUTH_CONSUMER_URL, timeout=timeout)
+    if session is not None:
+        response = session.get(OAUTH_CONSUMER_URL, timeout=timeout)
+    else:
+        with requests.Session() as http:
+            response = http.get(OAUTH_CONSUMER_URL, timeout=timeout)
     response.raise_for_status()
     payload = response.json()
     if not isinstance(payload, dict):
@@ -96,6 +119,7 @@ def get_oauth_consumer(
         raise GarminAuthError("OAuth consumer payload missing consumer_key or consumer_secret")
 
     pair = (consumer_key.strip(), consumer_secret.strip())
+    register_runtime_secret(pair[1], emit_ci_mask=True)
     with _CONSUMER_CACHE_LOCK:
         _CACHED_OAUTH_CONSUMER = pair
     return pair
@@ -112,10 +136,11 @@ def _normalize_oauth1_token(
         raise GarminAuthError("OAuth1 token is missing non-empty 'oauth_token_secret'")
 
     raw_domain = raw.get("domain")
+    fallback_domain = validate_garmin_domain(default_domain)
     domain = (
-        raw_domain.strip()
-        if isinstance(raw_domain, str) and raw_domain.strip()
-        else (default_domain or DEFAULT_GARMIN_DOMAIN)
+        validate_garmin_domain(raw_domain)
+        if raw_domain is not None and (not isinstance(raw_domain, str) or raw_domain.strip())
+        else fallback_domain
     )
 
     normalized: dict[str, Any] = {field: raw.get(field) for field in OAUTH1_TOKEN_FIELDS}
@@ -237,22 +262,23 @@ def get_oauth1_token_from_ticket(
     clean_ticket = ticket.strip()
     if not clean_ticket:
         raise GarminAuthError("Garmin SSO ticket must not be empty")
-    clean_domain = domain.strip() or DEFAULT_GARMIN_DOMAIN
+    clean_domain = validate_garmin_domain(domain)
     clean_login_url = login_url.strip() or GARMIN_SSO_EMBED_URL
 
-    http = session if session is not None else requests.Session()
-    consumer_key, consumer_secret = get_oauth_consumer(session=http, timeout=timeout)
-    auth = OAuth1(consumer_key, consumer_secret)
-    url = f"https://connectapi.{clean_domain}/oauth-service/oauth/preauthorized"
-    params = {
-        "ticket": clean_ticket,
-        "login-url": clean_login_url,
-        "accepts-mfa-tokens": "true",
-    }
-    headers = {"User-Agent": GARMIN_USER_AGENT}
+    with contextlib.ExitStack() as stack:
+        http = session if session is not None else stack.enter_context(requests.Session())
+        consumer_key, consumer_secret = get_oauth_consumer(session=http, timeout=timeout)
+        auth = OAuth1(consumer_key, consumer_secret)
+        url = f"https://connectapi.{clean_domain}/oauth-service/oauth/preauthorized"
+        params = {
+            "ticket": clean_ticket,
+            "login-url": clean_login_url,
+            "accepts-mfa-tokens": "true",
+        }
+        headers = {"User-Agent": GARMIN_USER_AGENT}
 
-    response = http.get(url, params=params, headers=headers, auth=auth, timeout=timeout)
-    response.raise_for_status()
+        response = http.get(url, params=params, headers=headers, auth=auth, timeout=timeout)
+        response.raise_for_status()
 
     parsed = parse_qs(response.text, keep_blank_values=False)
     oauth_token = parsed.get("oauth_token", [""])[0]
@@ -282,26 +308,32 @@ def exchange_oauth1_for_oauth2(
     """Exchange a long-lived OAuth1 token for a fresh OAuth2 access token."""
     normalized_oauth1 = _normalize_oauth1_token(oauth1_token)
     domain = normalized_oauth1["domain"]
-    http = session if session is not None else requests.Session()
-    consumer_key, consumer_secret = get_oauth_consumer(session=http, timeout=timeout)
 
-    auth = OAuth1(
-        consumer_key,
-        consumer_secret,
-        resource_owner_key=normalized_oauth1["oauth_token"],
-        resource_owner_secret=normalized_oauth1["oauth_token_secret"],
-    )
-    url = f"https://connectapi.{domain}/oauth-service/oauth/exchange/user/2.0"
-    headers = {
-        "User-Agent": GARMIN_USER_AGENT,
-        "Content-Type": "application/x-www-form-urlencoded",
-    }
-    mfa_token = normalized_oauth1.get("mfa_token")
-    data = {"mfa_token": mfa_token} if isinstance(mfa_token, str) and mfa_token.strip() else None
+    with contextlib.ExitStack() as stack:
+        http = session if session is not None else stack.enter_context(requests.Session())
+        consumer_key, consumer_secret = get_oauth_consumer(session=http, timeout=timeout)
 
-    response = http.post(url, data=data, headers=headers, auth=auth, timeout=timeout)
-    response.raise_for_status()
-    return _build_oauth2_token_from_response(response.json(), time_fn=time_fn)
+        auth = OAuth1(
+            consumer_key,
+            consumer_secret,
+            resource_owner_key=normalized_oauth1["oauth_token"],
+            resource_owner_secret=normalized_oauth1["oauth_token_secret"],
+        )
+        url = f"https://connectapi.{domain}/oauth-service/oauth/exchange/user/2.0"
+        headers = {
+            "User-Agent": GARMIN_USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        mfa_token = normalized_oauth1.get("mfa_token")
+        data = (
+            {"mfa_token": mfa_token} if isinstance(mfa_token, str) and mfa_token.strip() else None
+        )
+
+        response = http.post(url, data=data, headers=headers, auth=auth, timeout=timeout)
+        response.raise_for_status()
+        payload = response.json()
+
+    return _build_oauth2_token_from_response(payload, time_fn=time_fn)
 
 
 def complete_ticket_exchange(
@@ -314,15 +346,16 @@ def complete_ticket_exchange(
     time_fn: Callable[[], float] = time.time,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run full browser ticket -> OAuth1 -> OAuth2 exchange."""
-    http = session if session is not None else requests.Session()
-    oauth1 = get_oauth1_token_from_ticket(
-        ticket,
-        domain=domain,
-        login_url=login_url,
-        session=http,
-        timeout=timeout,
-    )
-    oauth2 = exchange_oauth1_for_oauth2(oauth1, session=http, timeout=timeout, time_fn=time_fn)
+    with contextlib.ExitStack() as stack:
+        http = session if session is not None else stack.enter_context(requests.Session())
+        oauth1 = get_oauth1_token_from_ticket(
+            ticket,
+            domain=domain,
+            login_url=login_url,
+            session=http,
+            timeout=timeout,
+        )
+        oauth2 = exchange_oauth1_for_oauth2(oauth1, session=http, timeout=timeout, time_fn=time_fn)
     return oauth1, oauth2
 
 
@@ -357,6 +390,10 @@ def resolve_token_cache_path(cache_dir: str | Path, alias: str) -> Path:
     return candidate
 
 
+def _hash_oauth1_token(oauth_token: str) -> str:
+    return hashlib.sha256(oauth_token.encode("utf-8")).hexdigest()
+
+
 def _extract_expires_at(oauth2_token: dict[str, Any] | None) -> float:
     if not isinstance(oauth2_token, dict):
         return 0.0
@@ -381,21 +418,20 @@ def load_cached_oauth2_token(
         return None
 
     if (
-        not isinstance(payload, list)
-        or len(payload) != 2
-        or not isinstance(payload[0], dict)
-        or not isinstance(payload[1], dict)
+        not isinstance(payload, dict)
+        or payload.get("version") != TOKEN_CACHE_SCHEMA_VERSION
+        or not isinstance(payload.get("oauth1_token_sha256"), str)
+        or not isinstance(payload.get("oauth2_token"), dict)
     ):
-        logger.warning("Ignoring invalid Garmin token cache structure in %s", cache_path)
+        logger.warning("Ignoring invalid or legacy Garmin token cache structure in %s", cache_path)
         return None
 
-    cached_oauth1 = payload[0]
-    cached_oauth1_value = cached_oauth1.get("oauth_token")
-    if cached_oauth1_value != expected_oauth1_token:
-        logger.debug("Ignoring Garmin token cache %s: oauth_token mismatch", cache_path)
+    expected_hash = _hash_oauth1_token(expected_oauth1_token)
+    if not hmac.compare_digest(payload["oauth1_token_sha256"], expected_hash):
+        logger.debug("Ignoring Garmin token cache %s: oauth_token hash mismatch", cache_path)
         return None
 
-    cached_oauth2 = _normalize_oauth2_token(payload[1])
+    cached_oauth2 = _normalize_oauth2_token(payload["oauth2_token"])
     access_token = cached_oauth2.get("access_token")
     if not isinstance(access_token, str) or not access_token.strip():
         return None
@@ -410,9 +446,23 @@ def save_cached_tokens_atomic(
     oauth1_token: dict[str, Any],
     oauth2_token: dict[str, Any],
 ) -> None:
-    """Atomically write [oauth1, oauth2] JSON to cache_path with 0600 permissions."""
+    """Atomically write hashed OAuth1 id + OAuth2 token JSON with 0600 permissions.
+
+    Long-lived OAuth1 secrets (oauth_token_secret, mfa_token) are never persisted to disk.
+    """
+    normalized_oauth1 = _normalize_oauth1_token(oauth1_token)
+    normalized_oauth2 = _normalize_oauth2_token(oauth2_token)
+    cache_payload = {
+        "version": TOKEN_CACHE_SCHEMA_VERSION,
+        "oauth1_token_sha256": _hash_oauth1_token(normalized_oauth1["oauth_token"]),
+        "oauth2_token": normalized_oauth2,
+    }
+
     cache_dir = cache_path.parent
     cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            os.chmod(cache_dir, 0o700)
 
     fd, tmp_path_str = tempfile.mkstemp(
         prefix=f".{cache_path.stem}.",
@@ -423,11 +473,7 @@ def save_cached_tokens_atomic(
         if os.name == "posix":
             os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(
-                [_normalize_oauth1_token(oauth1_token), _normalize_oauth2_token(oauth2_token)],
-                handle,
-                separators=(",", ":"),
-            )
+            json.dump(cache_payload, handle, separators=(",", ":"))
             handle.flush()
             os.fsync(handle.fileno())
         if os.name != "posix":

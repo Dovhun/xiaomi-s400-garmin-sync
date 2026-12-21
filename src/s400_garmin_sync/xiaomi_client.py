@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import struct
 import time
@@ -31,6 +32,7 @@ XIAOMI_HOME_SID = "xiaomiio"
 DEFAULT_SCALE_MODEL = "yunmai.scales.ms104"
 XIAOMI_LOGIN_URL = f"https://account.xiaomi.com/pass/serviceLogin?_json=true&sid={XIAOMI_HOME_SID}"
 LOGIN_RESPONSE_PREFIX = "&&&START&&&"
+ALLOWED_XIAOMI_AUTH_DOMAINS: tuple[str, ...] = ("mi.com", "xiaomi.com")
 
 RC4_DROP_BYTES = 1024
 NONCE_RANDOM_BYTES = 8
@@ -121,6 +123,20 @@ def build_client_sign(nonce: str | int, ssecurity_b64: str) -> str:
     return base64.b64encode(hashlib.sha1(raw).digest()).decode("ascii")
 
 
+def validate_xiaomi_auth_location(location: str) -> None:
+    """Ensure Xiaomi serviceLogin redirect URL uses HTTPS on an official Xiaomi domain."""
+    parsed = urlsplit(location.strip())
+    host = (parsed.hostname or "").lower()
+    is_allowed_host = any(
+        host == domain or host.endswith(f".{domain}") for domain in ALLOWED_XIAOMI_AUTH_DOMAINS
+    )
+    if parsed.scheme != "https" or not is_allowed_host:
+        raise XiaomiAuthError(
+            f"Refusing untrusted Xiaomi serviceLogin redirect URL "
+            f"(scheme={parsed.scheme!r}, host={host!r})"
+        )
+
+
 def append_client_sign(location: str, nonce: str | int | None, ssecurity_b64: str) -> str:
     """Append clientSign query param to serviceLogin location URL if missing."""
     if nonce is None or not str(nonce).strip():
@@ -171,7 +187,7 @@ def _parse_optional_float(raw: Any) -> float | None:
             return None
     else:
         return None
-    return val if val > 0 else None
+    return val if math.isfinite(val) and val > 0 else None
 
 
 def _parse_optional_int(raw: Any) -> int | None:
@@ -374,8 +390,10 @@ class XiaomiCloudClient:
         except Exception as exc:
             raise XiaomiAuthError("Invalid base64 ssecurity in serviceLogin response") from exc
 
+        location_str = str(location)
+        validate_xiaomi_auth_location(location_str)
         signed_location = append_client_sign(
-            str(location),
+            location_str,
             login_data.get("nonce"),
             ssecurity_b64,
         )

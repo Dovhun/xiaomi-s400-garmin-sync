@@ -335,3 +335,73 @@ def test_http_retries_5xx_then_succeeds() -> None:
     assert resp.status_code == 200
     assert session.request.call_count == 2
     assert sleeps == [0.5]
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        "http://sts.api.io.mi.com/sts?ticket=0",
+        "https://evil.example/sts?ticket=0",
+        "https://mi.com.evil.example/sts?ticket=0",
+        "https://notxiaomi.com/sts?ticket=0",
+    ],
+)
+def test_xiaomi_client_rejects_untrusted_auth_redirect_location(bad_location: str) -> None:
+    from s400_garmin_sync.xiaomi_client import XiaomiAuthError
+
+    ssecurity_b64 = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    login_body = LOGIN_RESPONSE_PREFIX + json.dumps(
+        {
+            "code": 0,
+            "userId": 12345678,
+            "ssecurity": ssecurity_b64,
+            "nonce": 111222,
+            "location": bad_location,
+        }
+    )
+
+    session = MagicMock(spec=requests.Session)
+    session.request.return_value = _make_response(200, text=login_body)
+
+    cfg = XiaomiConfig(user_id="12345678", pass_token="SYNTH_PASS", region="de", lookback_days=7)
+    client = XiaomiCloudClient(cfg, session=session, sleep_fn=lambda _: None)
+
+    with pytest.raises(XiaomiAuthError, match="untrusted Xiaomi serviceLogin redirect"):
+        client.authenticate()
+
+    # Must abort before requesting the untrusted redirect URL
+    assert session.request.call_count == 1
+
+
+def test_parse_ms104_item_rejects_non_finite_floats() -> None:
+    ts_ms = int(datetime(2026, 3, 15, 7, 0, 0, tzinfo=UTC).timestamp() * 1000)
+
+    # Infinite weight -> rejected completely
+    inf_weight_item = {
+        "accountId": 1,
+        "createTime": ts_ms,
+        "fromSource": 1,
+        "data": {"weight": float("inf"), "bmi": 22.0},
+    }
+    assert parse_ms104_item(inf_weight_item) is None
+
+    # Valid weight with NaN/Inf optional metrics -> optional metrics safely become None
+    mixed_item = {
+        "accountId": 1,
+        "createTime": ts_ms,
+        "fromSource": 1,
+        "data": {
+            "weight": 75.5,
+            "bmi": "Infinity",
+            "bfp": float("nan"),
+            "bwp": "nan",
+            "smm": 34.0,
+        },
+    }
+    parsed = parse_ms104_item(mixed_item)
+    assert parsed is not None
+    assert parsed.weight_kg == pytest.approx(75.5)
+    assert parsed.bmi is None
+    assert parsed.fat_pct is None
+    assert parsed.water_pct is None
+    assert parsed.muscle_mass_kg == pytest.approx(34.0)

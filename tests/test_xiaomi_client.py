@@ -405,3 +405,34 @@ def test_parse_ms104_item_rejects_non_finite_floats() -> None:
     assert parsed.fat_pct is None
     assert parsed.water_pct is None
     assert parsed.muscle_mass_kg == pytest.approx(34.0)
+
+
+def test_xiaomi_cn_region_rejects_non_numeric_user_id() -> None:
+    from s400_garmin_sync.xiaomi_client import XiaomiAPIError
+
+    session = MagicMock(spec=requests.Session)
+    cfg = XiaomiConfig(
+        user_id="user@example.com",
+        pass_token="SYNTH_PASS",
+        region="cn",
+        lookback_days=7,
+    )
+    client = XiaomiCloudClient(cfg, session=session, sleep_fn=lambda _: None)
+
+    with pytest.raises(XiaomiAPIError, match="numeric XIAOMI_USER_ID"):
+        client.fetch_data(include_account_list=False)
+
+
+def test_xiaomi_client_closes_only_owned_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    injected = MagicMock(spec=requests.Session)
+    cfg = XiaomiConfig(user_id="12345", pass_token="SYNTH_PASS", region="de", lookback_days=7)
+
+    with XiaomiCloudClient(cfg, session=injected):
+        pass
+    injected.close.assert_not_called()
+
+    owned_session = MagicMock(spec=requests.Session)
+    monkeypatch.setattr("s400_garmin_sync.xiaomi_client.requests.Session", lambda: owned_session)
+    with XiaomiCloudClient(cfg):
+        pass
+    owned_session.close.assert_called_once()

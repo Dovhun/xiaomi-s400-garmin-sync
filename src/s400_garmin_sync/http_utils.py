@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import requests
 
@@ -64,7 +64,7 @@ def request_with_retry(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
     sleep_fn: Callable[[float], None] = time.sleep,
-    **kwargs: object,
+    **kwargs: Any,
 ) -> requests.Response:
     """Execute an HTTP request with bounded exponential backoff on network/5xx errors.
 
@@ -116,8 +116,9 @@ def request_with_retry(
 
         return response
 
-    assert last_exc is not None
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Unreachable retry loop exit")
 
 
 def call_with_retry(

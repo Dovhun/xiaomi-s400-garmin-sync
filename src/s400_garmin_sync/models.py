@@ -4,9 +4,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 MuscleMassField = Literal["smm", "slm"]
+
+
+def normalize_member_id(value: Any) -> str | None:
+    """Normalize a Xiaomi accountId/member_id (including integer 0) to str or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+    cleaned = str(value).strip()
+    return cleaned if cleaned else None
 
 
 @dataclass(frozen=True, slots=True)

@@ -22,6 +22,7 @@ from urllib.parse import parse_qs
 import requests
 from requests_oauthlib import OAuth1
 
+from s400_garmin_sync.http_utils import call_with_retry
 from s400_garmin_sync.security import register_runtime_secret
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,8 @@ SUPPORTED_GARMIN_DOMAINS: frozenset[str] = frozenset({"garmin.com", "garmin.cn"}
 GARMIN_USER_AGENT = "com.garmin.android.apps.connectmobile"
 GARMIN_SSO_EMBED_URL = "https://sso.garmin.com/sso/embed"
 OAUTH_CONSUMER_URL = "https://thegarth.s3.amazonaws.com/oauth_consumer.json"
+GARMIN_OAUTH_CONSUMER_KEY_ENV = "GARMIN_OAUTH_CONSUMER_KEY"
+GARMIN_OAUTH_CONSUMER_SECRET_ENV = "GARMIN_OAUTH_CONSUMER_SECRET"
 TOKEN_REFRESH_MARGIN_SECONDS = 60
 GARMIN_TOKEN_CACHE_ENV = "GARMIN_TOKEN_CACHE_DIR"
 TOKEN_CACHE_SCHEMA_VERSION = 2
@@ -91,22 +94,44 @@ def get_oauth_consumer(
     session: requests.Session | None = None,
     timeout: int | float | tuple[float, float] = 30,
 ) -> tuple[str, str]:
-    """Fetch and cache the Garmin OAuth1 consumer key/secret for the current process."""
+    """Load and cache the Garmin OAuth1 consumer key/secret for the current process.
+
+    If GARMIN_OAUTH_CONSUMER_KEY and GARMIN_OAUTH_CONSUMER_SECRET are set in the
+    environment, they take precedence over fetching OAUTH_CONSUMER_URL.
+    """
     global _CACHED_OAUTH_CONSUMER
 
     with _CONSUMER_CACHE_LOCK:
         if _CACHED_OAUTH_CONSUMER is not None:
             return _CACHED_OAUTH_CONSUMER
 
-    if session is not None:
-        response = session.get(OAUTH_CONSUMER_URL, timeout=timeout)
-    else:
-        with requests.Session() as http:
-            response = http.get(OAUTH_CONSUMER_URL, timeout=timeout)
-    response.raise_for_status()
-    payload = response.json()
-    if not isinstance(payload, dict):
-        raise GarminAuthError("Unexpected OAuth consumer payload format (expected JSON object)")
+    env_key = os.environ.get(GARMIN_OAUTH_CONSUMER_KEY_ENV, "").strip()
+    env_secret = os.environ.get(GARMIN_OAUTH_CONSUMER_SECRET_ENV, "").strip()
+    if env_key or env_secret:
+        if not env_key or not env_secret:
+            raise GarminAuthError(
+                f"Both {GARMIN_OAUTH_CONSUMER_KEY_ENV} and {GARMIN_OAUTH_CONSUMER_SECRET_ENV} "
+                "must be set together"
+            )
+        pair = (env_key, env_secret)
+        register_runtime_secret(pair[1], emit_ci_mask=True)
+        with _CONSUMER_CACHE_LOCK:
+            _CACHED_OAUTH_CONSUMER = pair
+        return pair
+
+    def _fetch_consumer() -> dict[str, Any]:
+        if session is not None:
+            response = session.get(OAUTH_CONSUMER_URL, timeout=timeout)
+        else:
+            with requests.Session() as http:
+                response = http.get(OAUTH_CONSUMER_URL, timeout=timeout)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise GarminAuthError("Unexpected OAuth consumer payload format (expected JSON object)")
+        return payload
+
+    payload = call_with_retry(_fetch_consumer, operation_name="garmin.get_oauth_consumer")
 
     consumer_key = payload.get("consumer_key")
     consumer_secret = payload.get("consumer_secret")
@@ -379,12 +404,12 @@ def needs_oauth2_refresh(
 
 
 def resolve_token_cache_path(cache_dir: str | Path, alias: str) -> Path:
-    """Return a safe <cache_dir>/<alias>.json path without allowing path traversal."""
+    """Return a safe, collision-free <cache_dir>/<alias>-<hash>.json cache path."""
     base_dir = Path(cache_dir).expanduser().resolve()
+    alias_hash = hashlib.sha256(alias.encode("utf-8")).hexdigest()[:8]
     sanitized = _SAFE_ALIAS_RE.sub("_", alias.strip()).strip("._-")
-    if not sanitized:
-        sanitized = hashlib.sha256(alias.encode("utf-8")).hexdigest()[:16]
-    candidate = (base_dir / f"{sanitized}.json").resolve()
+    filename = f"{sanitized}-{alias_hash}.json" if sanitized else f"{alias_hash}.json"
+    candidate = (base_dir / filename).resolve()
     if not candidate.is_relative_to(base_dir):
         raise GarminAuthError(f"Refusing unsafe token cache path for alias {alias!r}")
     return candidate

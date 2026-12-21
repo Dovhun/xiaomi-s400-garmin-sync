@@ -149,6 +149,7 @@ class GarminClient:
         self._timeout_seconds = timeout_seconds
         self._sleep_fn = sleep_fn
         self._time_fn = time_fn
+        self._owns_session = session is None
         self._session = session if session is not None else requests.Session()
 
         register_runtime_secret(tokens_dump)
@@ -156,6 +157,7 @@ class GarminClient:
         try:
             oauth1_token, oauth2_token = loads_garmin_tokens(tokens_dump)
         except GarminAuthError as exc:
+            self.close()
             raise GarminClientError(
                 f"Failed to restore Garmin session in memory for profile {alias!r}"
             ) from exc
@@ -166,6 +168,17 @@ class GarminClient:
 
         self._cache_path: Path | None = self._resolve_cache_path(token_cache_dir)
         self._load_fresher_cached_oauth2()
+
+    def close(self) -> None:
+        """Close the underlying HTTP session if created by this client."""
+        if self._owns_session:
+            self._session.close()
+
+    def __enter__(self) -> GarminClient:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
     def _resolve_cache_path(self, token_cache_dir: str | Path | None) -> Path | None:
         if token_cache_dir is _UNSET:

@@ -5,19 +5,14 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
-from s400_garmin_sync.models import RoutingResult, ScaleMeasurement, UserProfile
+from s400_garmin_sync.models import (
+    RoutingResult,
+    ScaleMeasurement,
+    UserProfile,
+    normalize_member_id,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def normalize_member_id(value: str | int | None) -> str | None:
-    """Normalize a member_id/accountId (including integer 0) to str or None."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return str(value)
-    cleaned = value.strip()
-    return cleaned if cleaned else None
 
 
 def normalize_member_name(value: str | None) -> str | None:

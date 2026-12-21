@@ -188,9 +188,11 @@ def configure_logging(
     masking_filter.register_secrets(secrets, emit_ci_mask=True)
 
     if not root_logger.handlers:
-        handler = logging.StreamHandler(sys.stderr)
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s"))
-        root_logger.addHandler(handler)
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+        )
+        root_logger.addHandler(stream_handler)
 
     if masking_filter not in root_logger.filters:
         root_logger.addFilter(masking_filter)

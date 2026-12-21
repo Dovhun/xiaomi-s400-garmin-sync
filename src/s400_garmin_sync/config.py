@@ -12,7 +12,11 @@ from typing import Any, cast
 
 from dotenv import load_dotenv
 
-from s400_garmin_sync.models import MuscleMassField, UserProfile
+from s400_garmin_sync.garmin_auth import (
+    GARMIN_OAUTH_CONSUMER_SECRET_ENV,
+    GARMIN_TOKEN_CACHE_ENV,
+)
+from s400_garmin_sync.models import MuscleMassField, UserProfile, normalize_member_id
 
 SUPPORTED_XIAOMI_REGIONS: frozenset[str] = frozenset({"cn", "de", "i2", "ru", "sg", "us"})
 SUPPORTED_MUSCLE_MASS_FIELDS: frozenset[str] = frozenset({"smm", "slm"})
@@ -46,6 +50,7 @@ class AppConfig:
 
     xiaomi: XiaomiConfig
     profiles: tuple[UserProfile, ...]
+    garmin_token_cache_dir: Path | None = None
 
 
 def _require_non_empty(env: Mapping[str, str], key: str) -> str:
@@ -88,14 +93,9 @@ def _parse_muscle_mass_field(raw: str | None) -> MuscleMassField:
 def _normalize_optional_member_id(raw: Any, alias: str) -> str | None:
     if raw is None:
         return None
-    if isinstance(raw, bool):
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
         raise ConfigError(f"Profile {alias!r}: xiaomi_member_id must be a string or integer")
-    if isinstance(raw, int):
-        return str(raw)
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        return cleaned if cleaned else None
-    raise ConfigError(f"Profile {alias!r}: xiaomi_member_id must be a string or integer")
+    return normalize_member_id(raw)
 
 
 def _normalize_optional_name(raw: Any, alias: str) -> str | None:
@@ -243,7 +243,13 @@ def load_app_config(
 
     xiaomi_cfg = load_xiaomi_config(env, load_env_file=False)
     profiles = load_profiles(env)
-    return AppConfig(xiaomi=xiaomi_cfg, profiles=profiles)
+    raw_cache_dir = env.get(GARMIN_TOKEN_CACHE_ENV, "").strip()
+    cache_dir = Path(raw_cache_dir) if raw_cache_dir else None
+    return AppConfig(
+        xiaomi=xiaomi_cfg,
+        profiles=profiles,
+        garmin_token_cache_dir=cache_dir,
+    )
 
 
 def collect_env_secrets(
@@ -252,7 +258,7 @@ def collect_env_secrets(
 ) -> list[str]:
     """Collect sensitive values from environment variables for log redaction."""
     secrets: list[str] = []
-    for key in ("XIAOMI_PASS_TOKEN", "PROFILES_JSON"):
+    for key in ("XIAOMI_PASS_TOKEN", "PROFILES_JSON", GARMIN_OAUTH_CONSUMER_SECRET_ENV):
         val = env.get(key)
         if val:
             secrets.append(val)

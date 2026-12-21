@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "s400-garmin-sync"
-version = "0.1.0"
+version = "1.0.0"
 description = "Sync Xiaomi Body Composition Scale S400 (yunmai.scales.ms104) measurements to multiple Garmin Connect accounts."
 readme = "README.md"
 license = {text = "MIT"}

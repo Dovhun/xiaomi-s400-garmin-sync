@@ -16,6 +16,8 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 import requests
 
 from s400_garmin_sync.config import (
+    MAX_LOOKBACK_DAYS,
+    MIN_LOOKBACK_DAYS,
     ConfigError,
     collect_env_secrets,
     load_app_config,
@@ -300,13 +302,13 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
 
     configure_logging(secrets=[xiaomi_cfg.pass_token])
     days = args.days if args.days is not None else xiaomi_cfg.lookback_days
-    if days < 1:
-        logger.error("--days must be >= 1")
+    if not (MIN_LOOKBACK_DAYS <= days <= MAX_LOOKBACK_DAYS):
+        logger.error("--days must be between %d and %d", MIN_LOOKBACK_DAYS, MAX_LOOKBACK_DAYS)
         return 2
 
-    client = XiaomiCloudClient(xiaomi_cfg)
     try:
-        result = client.fetch_data(lookback_days=days, include_account_list=True)
+        with XiaomiCloudClient(xiaomi_cfg) as client:
+            result = client.fetch_data(lookback_days=days, include_account_list=True)
     except Exception as exc:
         logger.error("Failed to fetch data from Xiaomi Cloud: %s", exc)
         return 1
@@ -333,6 +335,8 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
             json.dumps(list(result.raw_items), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+        if os.name == "posix":
+            os.chmod(dump_path, 0o600)
         print(f"\nRaw JSON dump saved to: {dump_path}")
 
     return 0
@@ -349,8 +353,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     configure_logging(secrets=collect_env_secrets(os.environ, app_cfg.profiles))
 
     days = args.days if args.days is not None else app_cfg.xiaomi.lookback_days
-    if days < 1:
-        logger.error("--days must be >= 1")
+    if not (MIN_LOOKBACK_DAYS <= days <= MAX_LOOKBACK_DAYS):
+        logger.error("--days must be between %d and %d", MIN_LOOKBACK_DAYS, MAX_LOOKBACK_DAYS)
         return 2
 
     try:

@@ -11,15 +11,19 @@ jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install pinned project and dev dependencies
         run: |
@@ -31,6 +35,9 @@ jobs:
 
       - name: Check ruff formatting
         run: ruff format --check .
+
+      - name: Run mypy type check
+        run: mypy src tests
 
       - name: Run pytest
         run: pytest

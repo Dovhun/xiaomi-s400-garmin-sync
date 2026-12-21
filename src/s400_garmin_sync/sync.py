@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Protocol
 
 from s400_garmin_sync.config import AppConfig
@@ -74,8 +76,20 @@ def is_duplicate_timestamp(
     )
 
 
-def _default_garmin_factory(tokens_dump: str, profile: UserProfile) -> GarminUploader:
-    return GarminClient(tokens_dump, alias=profile.alias)
+def _close_if_supported(client: object) -> None:
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
+def _resolve_effective_cache_dir(
+    config: AppConfig,
+    env: Mapping[str, str],
+) -> Path | None:
+    if config.garmin_token_cache_dir is not None:
+        return config.garmin_token_cache_dir
+    raw = env.get(GARMIN_TOKEN_CACHE_ENV, "").strip()
+    return Path(raw) if raw else None
 
 
 def _sync_single_profile(
@@ -85,7 +99,8 @@ def _sync_single_profile(
     days: int,
     dry_run: bool,
     env: Mapping[str, str],
-    garmin_client_factory: GarminClientFactory,
+    token_cache_dir: Path | None,
+    garmin_client_factory: GarminClientFactory | None,
     tolerance_seconds: int,
     now_utc: datetime | None,
 ) -> ProfileSyncResult:
@@ -103,90 +118,97 @@ def _sync_single_profile(
             f"for profile {profile.alias!r}"
         )
 
-    if garmin_client_factory is _default_garmin_factory and GARMIN_TOKEN_CACHE_ENV in env:
+    if garmin_client_factory is None:
         garmin_client: GarminUploader = GarminClient(
             tokens_dump,
             alias=profile.alias,
-            token_cache_dir=env.get(GARMIN_TOKEN_CACHE_ENV),
+            token_cache_dir=token_cache_dir,
         )
     else:
         garmin_client = garmin_client_factory(tokens_dump, profile)
-    existing_timestamps = list(garmin_client.get_existing_weight_timestamps(days, now_utc=now_utc))
 
-    uploaded = 0
-    skipped_duplicate = 0
-    skipped_dry_run = 0
-    encoding_errors: list[str] = []
+    try:
+        existing_timestamps = list(
+            garmin_client.get_existing_weight_timestamps(days, now_utc=now_utc)
+        )
 
-    for measurement in measurements:
-        if is_duplicate_timestamp(
-            measurement.timestamp_utc,
-            existing_timestamps,
-            tolerance_seconds=tolerance_seconds,
-        ):
-            skipped_duplicate += 1
-            logger.info(
-                "Profile %r: skipping duplicate measurement at %s (%.2f kg)",
-                profile.alias,
-                measurement.timestamp_utc.isoformat(),
-                measurement.weight_kg,
-            )
-            continue
+        uploaded = 0
+        skipped_duplicate = 0
+        skipped_dry_run = 0
+        encoding_errors: list[str] = []
 
-        try:
-            fit_bytes = encode_weight_scale_fit(measurement)
-        except ValueError as exc:
-            logger.error(
-                "Profile %r: skipping unencodable measurement at %s (%.2f kg): %s",
-                profile.alias,
-                measurement.timestamp_utc.isoformat(),
-                measurement.weight_kg,
-                exc,
-            )
-            encoding_errors.append(_format_masked_error(exc))
-            continue
+        for measurement in measurements:
+            if is_duplicate_timestamp(
+                measurement.timestamp_utc,
+                existing_timestamps,
+                tolerance_seconds=tolerance_seconds,
+            ):
+                skipped_duplicate += 1
+                logger.info(
+                    "Profile %r: skipping duplicate measurement at %s (%.2f kg)",
+                    profile.alias,
+                    measurement.timestamp_utc.isoformat(),
+                    measurement.weight_kg,
+                )
+                continue
 
-        if dry_run:
-            skipped_dry_run += 1
+            try:
+                fit_bytes = encode_weight_scale_fit(measurement)
+            except ValueError as exc:
+                logger.error(
+                    "Profile %r: skipping unencodable measurement at %s (%.2f kg): %s",
+                    profile.alias,
+                    measurement.timestamp_utc.isoformat(),
+                    measurement.weight_kg,
+                    exc,
+                )
+                encoding_errors.append(_format_masked_error(exc))
+                continue
+
+            if dry_run:
+                skipped_dry_run += 1
+                existing_timestamps.append(measurement.timestamp_utc)
+                logger.info(
+                    "Profile %r [DRY-RUN]: would upload measurement at %s (%.2f kg, %d FIT bytes)",
+                    profile.alias,
+                    measurement.timestamp_utc.isoformat(),
+                    measurement.weight_kg,
+                    len(fit_bytes),
+                )
+                continue
+
+            try:
+                was_uploaded = garmin_client.upload_fit(fit_bytes)
+            except Exception as exc:
+                logger.exception(
+                    "Profile %r: upload failed at %s (%.2f kg); "
+                    "stopping remaining uploads for profile",
+                    profile.alias,
+                    measurement.timestamp_utc.isoformat(),
+                    measurement.weight_kg,
+                )
+                return ProfileSyncResult(
+                    alias=profile.alias,
+                    matched=matched_count,
+                    uploaded=uploaded,
+                    skipped_duplicate=skipped_duplicate,
+                    skipped_dry_run=skipped_dry_run,
+                    error=_format_masked_error(exc),
+                )
+
             existing_timestamps.append(measurement.timestamp_utc)
-            logger.info(
-                "Profile %r [DRY-RUN]: would upload measurement at %s (%.2f kg, %d FIT bytes)",
-                profile.alias,
-                measurement.timestamp_utc.isoformat(),
-                measurement.weight_kg,
-                len(fit_bytes),
-            )
-            continue
-
-        try:
-            was_uploaded = garmin_client.upload_fit(fit_bytes)
-        except Exception as exc:
-            logger.exception(
-                "Profile %r: upload failed at %s (%.2f kg); stopping remaining uploads for profile",
-                profile.alias,
-                measurement.timestamp_utc.isoformat(),
-                measurement.weight_kg,
-            )
-            return ProfileSyncResult(
-                alias=profile.alias,
-                matched=matched_count,
-                uploaded=uploaded,
-                skipped_duplicate=skipped_duplicate,
-                skipped_dry_run=skipped_dry_run,
-                error=_format_masked_error(exc),
-            )
-
-        existing_timestamps.append(measurement.timestamp_utc)
-        if was_uploaded:
-            uploaded += 1
-            logger.info(
-                "Profile %r: uploaded measurement at %s (%.2f kg)",
-                profile.alias,
-                measurement.timestamp_utc.isoformat(),
-                measurement.weight_kg,
-            )
-        else:
-            skipped_duplicate += 1
+            if was_uploaded:
+                uploaded += 1
+                logger.info(
+                    "Profile %r: uploaded measurement at %s (%.2f kg)",
+                    profile.alias,
+                    measurement.timestamp_utc.isoformat(),
+                    measurement.weight_kg,
+                )
+            else:
+                skipped_duplicate += 1
+    finally:
+        _close_if_supported(garmin_client)
 
     error_summary: str | None = None
     if encoding_errors:
@@ -214,20 +236,26 @@ def run_sync(
     days: int | None = None,
     env: Mapping[str, str] | None = None,
     xiaomi_client: XiaomiFetcher | None = None,
-    garmin_client_factory: GarminClientFactory = _default_garmin_factory,
+    garmin_client_factory: GarminClientFactory | None = None,
     tolerance_seconds: int = DEDUP_TOLERANCE_SECONDS,
     now_utc: datetime | None = None,
 ) -> SyncSummary:
     """Execute one full Xiaomi Cloud -> multi-account Garmin Connect sync cycle."""
     effective_days = days if days is not None else config.xiaomi.lookback_days
     effective_env = env if env is not None else os.environ
+    effective_cache_dir = _resolve_effective_cache_dir(config, effective_env)
 
-    fetcher = xiaomi_client if xiaomi_client is not None else XiaomiCloudClient(config.xiaomi)
-    fetch_result = fetcher.fetch_data(
-        lookback_days=effective_days,
-        now_utc=now_utc,
-        include_account_list=False,
-    )
+    with contextlib.ExitStack() as stack:
+        fetcher: XiaomiFetcher
+        if xiaomi_client is not None:
+            fetcher = xiaomi_client
+        else:
+            fetcher = stack.enter_context(XiaomiCloudClient(config.xiaomi))
+        fetch_result = fetcher.fetch_data(
+            lookback_days=effective_days,
+            now_utc=now_utc,
+            include_account_list=False,
+        )
 
     routing = route_measurements(fetch_result.measurements, config.profiles)
     routed_total = sum(len(items) for items in routing.by_profile.values())
@@ -242,6 +270,7 @@ def run_sync(
                 days=effective_days,
                 dry_run=dry_run,
                 env=effective_env,
+                token_cache_dir=effective_cache_dir,
                 garmin_client_factory=garmin_client_factory,
                 tolerance_seconds=tolerance_seconds,
                 now_utc=now_utc,

@@ -23,7 +23,12 @@ from s400_garmin_sync.http_utils import (
     DEFAULT_HTTP_TIMEOUT,
     request_with_retry,
 )
-from s400_garmin_sync.models import MuscleMassField, ScaleMeasurement, XiaomiMember
+from s400_garmin_sync.models import (
+    MuscleMassField,
+    ScaleMeasurement,
+    XiaomiMember,
+    normalize_member_id,
+)
 from s400_garmin_sync.security import register_runtime_secret
 
 logger = logging.getLogger(__name__)
@@ -160,18 +165,6 @@ def xiaomi_home_base_url(region: str) -> str:
     return f"https://{normalized}.api.io.mi.com/app"
 
 
-def normalize_member_id(raw: Any) -> str | None:
-    """Normalize a Xiaomi accountId/member_id (including int 0) to str or None."""
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, int):
-        return str(raw)
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        return cleaned if cleaned else None
-    return str(raw).strip() or None
-
-
 def _parse_optional_float(raw: Any) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -274,7 +267,8 @@ def parse_ms104_item(
     if timestamp_utc is None:
         return None
 
-    user_obj = payload.get("user") if isinstance(payload.get("user"), dict) else {}
+    raw_user = payload.get("user")
+    user_obj: dict[str, Any] = raw_user if isinstance(raw_user, dict) else {}
     member_id = normalize_member_id(item.get("accountId"))
     if member_id is None:
         member_id = normalize_member_id(user_obj.get("accountId"))
@@ -333,6 +327,7 @@ class XiaomiCloudClient:
     ) -> None:
         self._config = config
         self._model = model
+        self._owns_session = session is None
         self._session = session if session is not None else requests.Session()
         self._timeout = timeout
         self._sleep_fn = sleep_fn
@@ -340,6 +335,17 @@ class XiaomiCloudClient:
         self._ssecurity: bytes | None = None
         self._cookies_header: str | None = None
         self._authenticated_user_id: str = config.user_id
+
+    def close(self) -> None:
+        """Close the underlying HTTP session if created by this client."""
+        if self._owns_session:
+            self._session.close()
+
+    def __enter__(self) -> XiaomiCloudClient:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
     @property
     def is_authenticated(self) -> bool:
@@ -456,12 +462,19 @@ class XiaomiCloudClient:
 
         return cookies
 
+    def _cn_numeric_uid(self) -> int:
+        """Return integer Xiaomi UID required by CN-region endpoints."""
+        try:
+            return int(self._authenticated_user_id)
+        except ValueError as exc:
+            raise XiaomiAPIError("Xiaomi CN region requires a numeric XIAOMI_USER_ID") from exc
+
     def _api_request(self, api_path: str, payload: dict[str, Any]) -> Any:
         """Send an RC4-encrypted, signed POST request to Xiaomi Home Cloud."""
         if not self.is_authenticated:
             self.authenticate()
-        assert self._ssecurity is not None
-        assert self._cookies_header is not None
+        if self._ssecurity is None or not self._cookies_header:
+            raise XiaomiAuthError("Xiaomi Cloud client is not authenticated")
 
         base_url = xiaomi_home_base_url(self._config.region)
         params_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
@@ -521,12 +534,13 @@ class XiaomiCloudClient:
         """Best-effort fetch of scale member profiles from Xiaomi Cloud."""
         is_cn = self._config.region == "cn"
         api_path = "/eco/scale/account/list" if is_cn else "/eco/common/scale/account/list"
-        payload: dict[str, Any] = {
-            "model": self._model,
-            "uid": int(self._authenticated_user_id) if is_cn else self._authenticated_user_id,
-            "did": 0,
-        }
         try:
+            uid_value: int | str = self._cn_numeric_uid() if is_cn else self._authenticated_user_id
+            payload: dict[str, Any] = {
+                "model": self._model,
+                "uid": uid_value,
+                "did": 0,
+            }
             result = self._api_request(api_path, payload)
         except Exception as exc:
             logger.debug("Optional scale account list endpoint unavailable (%s): %s", api_path, exc)
@@ -574,7 +588,7 @@ class XiaomiCloudClient:
                 payload: dict[str, Any] = {
                     "param": {"endTime": end_time_ms, "beginTime": cursor_ms},
                     "model": self._model,
-                    "uid": int(self._authenticated_user_id),
+                    "uid": self._cn_numeric_uid(),
                     "did": 0,
                 }
             else:

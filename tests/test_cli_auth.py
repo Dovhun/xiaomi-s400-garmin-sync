@@ -455,3 +455,25 @@ def test_render_sync_summary_masks_secrets_in_error_column() -> None:
     assert secret_val not in rendered
     assert "ST-999-LEAK" not in rendered
     assert "***" in rendered
+
+
+def test_cli_fetch_and_sync_reject_days_above_max(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s400_garmin_sync.config import AppConfig, XiaomiConfig
+    from s400_garmin_sync.models import UserProfile
+
+    xiaomi_cfg = XiaomiConfig(user_id="123", pass_token="SYNTH_PASS", region="de", lookback_days=7)
+    app_cfg = AppConfig(
+        xiaomi=xiaomi_cfg,
+        profiles=(
+            UserProfile(
+                alias="person_1",
+                xiaomi_member_id="1",
+                garmin_tokens_env="GARMIN_TOKENS_USER1",
+            ),
+        ),
+    )
+    monkeypatch.setattr(cli, "load_xiaomi_config", lambda: xiaomi_cfg)
+    monkeypatch.setattr(cli, "load_app_config", lambda: app_cfg)
+
+    assert cli.main(["fetch", "--days", "366"]) == 2
+    assert cli.main(["sync", "--days", "366"]) == 2

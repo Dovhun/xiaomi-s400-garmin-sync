@@ -324,7 +324,7 @@ def test_token_cache_reads_fresher_cache_without_calling_exchange_or_writing(
 ) -> None:
     cache_dir = tmp_path / "garmin_cache"
     cache_dir.mkdir()
-    cache_file = cache_dir / "person_1.json"
+    cache_file = garmin_auth.resolve_token_cache_path(cache_dir, "person_1")
 
     fresher_expires_at = int(BASE_NOW) + 7200
     cached_payload = _make_v2_cache_payload(
@@ -367,7 +367,7 @@ def test_token_cache_writes_only_when_token_refreshed_and_omits_oauth1_secrets(
     tmp_path: Path,
 ) -> None:
     cache_dir = tmp_path / "garmin_cache"
-    cache_file = cache_dir / "person_1.json"
+    cache_file = garmin_auth.resolve_token_cache_path(cache_dir, "person_1")
 
     # 1) Valid token -> no refresh -> no cache file written
     valid_session = _FakeSession(weight_responses=[_json_response({"dailyWeightSummaries": []})])
@@ -435,7 +435,7 @@ def test_token_cache_writes_only_when_token_refreshed_and_omits_oauth1_secrets(
 def test_token_cache_ignores_cache_from_different_oauth_token(tmp_path: Path) -> None:
     cache_dir = tmp_path / "garmin_cache"
     cache_dir.mkdir()
-    cache_file = cache_dir / "person_1.json"
+    cache_file = garmin_auth.resolve_token_cache_path(cache_dir, "person_1")
 
     other_account_cache = _make_v2_cache_payload(
         oauth_token="OTHER_ACCOUNT_O1",
@@ -481,7 +481,7 @@ def test_token_cache_ignores_legacy_list_format_and_overwrites_on_refresh(
     caplog.set_level(logging.WARNING)
     cache_dir = tmp_path / "garmin_cache"
     cache_dir.mkdir()
-    cache_file = cache_dir / "person_1.json"
+    cache_file = garmin_auth.resolve_token_cache_path(cache_dir, "person_1")
     cache_file.write_text(
         json.dumps([{"oauth_token": "LEGACY_O1"}, {"access_token": "LEGACY_ACCESS"}]),
         encoding="utf-8",
@@ -515,7 +515,9 @@ def test_token_cache_ignores_corrupt_json(
     caplog.set_level(logging.WARNING)
     cache_dir = tmp_path / "garmin_cache"
     cache_dir.mkdir()
-    (cache_dir / "person_1.json").write_text("{not valid json", encoding="utf-8")
+    (garmin_auth.resolve_token_cache_path(cache_dir, "person_1")).write_text(
+        "{not valid json", encoding="utf-8"
+    )
 
     fake_session = _FakeSession(weight_responses=[_json_response({"dailyWeightSummaries": []})])
     client = GarminClient(
@@ -924,3 +926,78 @@ def test_sync_continues_past_single_unencodable_measurement() -> None:
     assert res.uploaded == 1
     assert res.error is not None
     assert "ValueError" in res.error
+
+
+def test_resolve_token_cache_path_prevents_alias_collisions(tmp_path: Path) -> None:
+    paths = [
+        garmin_auth.resolve_token_cache_path(tmp_path, alias)
+        for alias in ("user_1", "user 1", "user@1", "User_1", "../user_1")
+    ]
+    assert len(set(paths)) == len(paths)
+    base = tmp_path.resolve()
+    for path in paths:
+        assert path.is_relative_to(base)
+
+
+def test_garmin_client_closes_only_owned_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    injected = MagicMock(spec=requests.Session)
+    with GarminClient(
+        _make_tokens_dump(),
+        alias="person_1",
+        session=injected,
+        token_cache_dir=None,
+    ):
+        pass
+    injected.close.assert_not_called()
+
+    owned_session = MagicMock(spec=requests.Session)
+    monkeypatch.setattr("s400_garmin_sync.garmin_client.requests.Session", lambda: owned_session)
+    with GarminClient(_make_tokens_dump(), alias="person_1", token_cache_dir=None):
+        pass
+    owned_session.close.assert_called_once()
+
+
+def test_oauth_consumer_env_override_skips_s3_and_rejects_partial_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_session = _FakeSession()
+    monkeypatch.setenv("GARMIN_OAUTH_CONSUMER_KEY", "LOCAL_KEY")
+    monkeypatch.setenv("GARMIN_OAUTH_CONSUMER_SECRET", "LOCAL_SECRET_XYZ")
+
+    key, secret = garmin_auth.get_oauth_consumer(session=fake_session)  # type: ignore[arg-type]
+    assert (key, secret) == ("LOCAL_KEY", "LOCAL_SECRET_XYZ")
+    assert fake_session.consumer_fetches == 0
+
+    garmin_auth.clear_oauth_consumer_cache()
+    monkeypatch.delenv("GARMIN_OAUTH_CONSUMER_SECRET")
+    with pytest.raises(garmin_auth.GarminAuthError, match="must be set together"):
+        garmin_auth.get_oauth_consumer(session=fake_session)  # type: ignore[arg-type]
+
+
+def test_load_app_config_reads_cache_dir_and_collects_consumer_secret(tmp_path: Path) -> None:
+    from s400_garmin_sync.config import collect_env_secrets, load_app_config
+
+    cache_dir = tmp_path / "cache"
+    env = {
+        "XIAOMI_USER_ID": "12345",
+        "XIAOMI_PASS_TOKEN": "PASS_TOK",
+        "PROFILES_JSON": json.dumps(
+            [
+                {
+                    "alias": "person_1",
+                    "xiaomi_member_id": 0,
+                    "garmin_tokens_env": "GARMIN_TOKENS_USER1",
+                }
+            ]
+        ),
+        "GARMIN_TOKENS_USER1": "TOK_U1",
+        "GARMIN_TOKEN_CACHE_DIR": str(cache_dir),
+        "GARMIN_OAUTH_CONSUMER_SECRET": "LOCAL_CONS_SECRET",
+    }
+
+    cfg = load_app_config(env, load_env_file=False)
+    assert cfg.garmin_token_cache_dir == cache_dir
+    secrets = collect_env_secrets(env, cfg.profiles)
+    assert "LOCAL_CONS_SECRET" in secrets
+    assert "TOK_U1" in secrets
+    assert "PASS_TOK" in secrets

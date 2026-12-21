@@ -13,7 +13,6 @@ from typing import Any
 import requests
 
 from s400_garmin_sync.garmin_auth import (
-    DEFAULT_GARMIN_DOMAIN,
     GARMIN_TOKEN_CACHE_ENV,
     GARMIN_USER_AGENT,
     TOKEN_REFRESH_MARGIN_SECONDS,
@@ -25,6 +24,7 @@ from s400_garmin_sync.garmin_auth import (
     needs_oauth2_refresh,
     resolve_token_cache_path,
     save_cached_tokens_atomic,
+    validate_garmin_domain,
 )
 from s400_garmin_sync.http_utils import (
     call_with_retry,
@@ -214,9 +214,8 @@ class GarminClient:
 
     @property
     def domain(self) -> str:
-        """Return the Garmin domain for this account (e.g. 'garmin.com')."""
-        raw = self.oauth1_token.get("domain")
-        return raw.strip() if isinstance(raw, str) and raw.strip() else DEFAULT_GARMIN_DOMAIN
+        """Return the validated Garmin domain for this account (e.g. 'garmin.com')."""
+        return validate_garmin_domain(self.oauth1_token.get("domain"))
 
     @property
     def session(self) -> requests.Session:
@@ -224,7 +223,7 @@ class GarminClient:
         return self._session
 
     def dumps(self) -> str:
-        """Serialize current OAuth1/OAuth2 tokens in garth-compatible base64 JSON format."""
+        """Serialize current OAuth1/OAuth2 tokens as a base64-encoded JSON pair."""
         return dumps_garmin_tokens(self.oauth1_token, self.oauth2_token)
 
     def _refresh_oauth2_token(self) -> None:
@@ -273,43 +272,38 @@ class GarminClient:
             self._refresh_oauth2_token()
 
         url = f"https://connectapi.{self.domain}{path}"
-        refreshed_after_401 = False
 
-        def _send_once() -> requests.Response:
-            nonlocal refreshed_after_401
-            headers = self._build_api_headers(extra_headers)
-            response = self._session.request(
-                method,
-                url,
-                params=params,
-                files=files,
-                headers=headers,
-                timeout=self._timeout_seconds,
-            )
-            if response.status_code == HTTP_UNAUTHORIZED_STATUS and not refreshed_after_401:
-                refreshed_after_401 = True
-                logger.info(
-                    "Garmin API returned HTTP 401 for profile %r; refreshing OAuth2 token once",
-                    self._alias,
-                )
-                self._refresh_oauth2_token()
-                retry_headers = self._build_api_headers(extra_headers)
+        def _execute_with_retry() -> requests.Response:
+            def _send_once() -> requests.Response:
+                headers = self._build_api_headers(extra_headers)
                 response = self._session.request(
                     method,
                     url,
                     params=params,
                     files=files,
-                    headers=retry_headers,
+                    headers=headers,
                     timeout=self._timeout_seconds,
                 )
-            response.raise_for_status()
-            return response
+                response.raise_for_status()
+                return response
 
-        return call_with_retry(
-            _send_once,
-            operation_name=operation_name,
-            sleep_fn=self._sleep_fn,
-        )
+            return call_with_retry(
+                _send_once,
+                operation_name=operation_name,
+                sleep_fn=self._sleep_fn,
+            )
+
+        try:
+            return _execute_with_retry()
+        except Exception as exc:
+            if extract_http_status(exc) != HTTP_UNAUTHORIZED_STATUS:
+                raise
+            logger.info(
+                "Garmin API returned HTTP 401 for profile %r; refreshing OAuth2 token once",
+                self._alias,
+            )
+            self._refresh_oauth2_token()
+            return _execute_with_retry()
 
     def get_existing_weight_timestamps(
         self,

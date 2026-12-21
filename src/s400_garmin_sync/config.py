@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -112,8 +113,8 @@ def _parse_optional_weight(raw: Any, field_name: str, alias: str) -> float | Non
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ConfigError(f"Profile {alias!r}: {field_name} must be a positive number")
     value = float(raw)
-    if value <= 0:
-        raise ConfigError(f"Profile {alias!r}: {field_name} must be > 0")
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"Profile {alias!r}: {field_name} must be a finite number > 0")
     return value
 
 

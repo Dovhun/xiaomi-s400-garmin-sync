@@ -19,6 +19,7 @@ from s400_garmin_sync.models import (
     UserProfile,
 )
 from s400_garmin_sync.router import route_measurements
+from s400_garmin_sync.security import get_active_masking_filter
 from s400_garmin_sync.xiaomi_client import XiaomiCloudClient, XiaomiFetchResult
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,11 @@ class GarminUploader(Protocol):
 
 
 GarminClientFactory = Callable[[str, UserProfile], GarminUploader]
+
+
+def _format_masked_error(exc: BaseException) -> str:
+    """Format an exception message with active secret redaction applied."""
+    return get_active_masking_filter().mask_text(f"{type(exc).__name__}: {exc}")
 
 
 def is_duplicate_timestamp(
@@ -110,6 +116,7 @@ def _sync_single_profile(
     uploaded = 0
     skipped_duplicate = 0
     skipped_dry_run = 0
+    encoding_errors: list[str] = []
 
     for measurement in measurements:
         if is_duplicate_timestamp(
@@ -126,7 +133,18 @@ def _sync_single_profile(
             )
             continue
 
-        fit_bytes = encode_weight_scale_fit(measurement)
+        try:
+            fit_bytes = encode_weight_scale_fit(measurement)
+        except ValueError as exc:
+            logger.error(
+                "Profile %r: skipping unencodable measurement at %s (%.2f kg): %s",
+                profile.alias,
+                measurement.timestamp_utc.isoformat(),
+                measurement.weight_kg,
+                exc,
+            )
+            encoding_errors.append(_format_masked_error(exc))
+            continue
 
         if dry_run:
             skipped_dry_run += 1
@@ -140,7 +158,24 @@ def _sync_single_profile(
             )
             continue
 
-        was_uploaded = garmin_client.upload_fit(fit_bytes)
+        try:
+            was_uploaded = garmin_client.upload_fit(fit_bytes)
+        except Exception as exc:
+            logger.exception(
+                "Profile %r: upload failed at %s (%.2f kg); stopping remaining uploads for profile",
+                profile.alias,
+                measurement.timestamp_utc.isoformat(),
+                measurement.weight_kg,
+            )
+            return ProfileSyncResult(
+                alias=profile.alias,
+                matched=matched_count,
+                uploaded=uploaded,
+                skipped_duplicate=skipped_duplicate,
+                skipped_dry_run=skipped_dry_run,
+                error=_format_masked_error(exc),
+            )
+
         existing_timestamps.append(measurement.timestamp_utc)
         if was_uploaded:
             uploaded += 1
@@ -153,12 +188,22 @@ def _sync_single_profile(
         else:
             skipped_duplicate += 1
 
+    error_summary: str | None = None
+    if encoding_errors:
+        if len(encoding_errors) == 1:
+            error_summary = encoding_errors[0]
+        else:
+            error_summary = (
+                f"{len(encoding_errors)} measurement(s) failed FIT encoding: {encoding_errors[0]}"
+            )
+
     return ProfileSyncResult(
         alias=profile.alias,
         matched=matched_count,
         uploaded=uploaded,
         skipped_duplicate=skipped_duplicate,
         skipped_dry_run=skipped_dry_run,
+        error=error_summary,
     )
 
 
@@ -206,7 +251,7 @@ def run_sync(
             result = ProfileSyncResult(
                 alias=profile.alias,
                 matched=len(assigned),
-                error=f"{type(exc).__name__}: {exc}",
+                error=_format_masked_error(exc),
             )
         profile_results.append(result)
 

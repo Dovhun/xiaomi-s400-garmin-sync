@@ -10,6 +10,7 @@ import threading
 import traceback
 from collections.abc import Iterable
 from typing import Any, TextIO
+from urllib.parse import quote
 
 REDACTED = "***"
 MIN_LITERAL_SECRET_LEN = 4
@@ -29,8 +30,12 @@ _SENSITIVE_TOKEN_KEYS = (
     "ssecurity",
     "oauth_token_secret",
     "oauth_token",
+    "mfa_token",
     "access_token",
     "refresh_token",
+    "consumer_secret",
+    "clientSign",
+    "ticket",
 )
 
 _KEY_GROUP = "|".join(_SENSITIVE_TOKEN_KEYS)
@@ -98,13 +103,16 @@ class SecretMaskingFilter(logging.Filter):
         self.register_secrets(initial_secrets, emit_ci_mask=False)
 
     def register_secret(self, value: str | None, *, emit_ci_mask: bool = True) -> None:
-        """Register a literal secret value to redact from all logs."""
+        """Register a literal secret value (and its URL-encoded form) to redact from logs."""
         if not value or not value.strip():
             return
         if len(value) < MIN_LITERAL_SECRET_LEN:
             return
+        encoded = quote(value, safe="")
         with self._lock:
             self._secrets.add(value)
+            if encoded != value and len(encoded) >= MIN_LITERAL_SECRET_LEN:
+                self._secrets.add(encoded)
         if emit_ci_mask:
             mask_in_ci(value)
 

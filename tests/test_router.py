@@ -190,3 +190,13 @@ def test_config_profiles_json_takes_priority_over_profiles_file(tmp_path: Path) 
     assert len(profiles) == 1
     assert profiles[0].alias == "from_env"
     assert profiles[0].xiaomi_member_id == "0"
+
+
+@pytest.mark.parametrize("bad_value", ["NaN", "Infinity", "-Infinity"])
+def test_config_rejects_non_finite_weight_bounds(bad_value: str) -> None:
+    raw = (
+        f'[{{"alias": "person_1", "xiaomi_member_id": "1", '
+        f'"garmin_tokens_env": "GARMIN_TOKENS_USER1", "weight_min_kg": {bad_value}}}]'
+    )
+    with pytest.raises(ConfigError, match="finite number"):
+        parse_profiles_json(raw)

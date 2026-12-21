@@ -294,6 +294,30 @@ def test_garmin_client_refreshes_once_on_401_and_stops_on_second_401() -> None:
     assert len(failing_session.request_calls) == 2
 
 
+def _make_v2_cache_payload(
+    *,
+    oauth_token: str,
+    access_token: str,
+    expires_at: int,
+    expires_in: int = 7200,
+) -> dict[str, Any]:
+    return {
+        "version": garmin_auth.TOKEN_CACHE_SCHEMA_VERSION,
+        "oauth1_token_sha256": garmin_auth._hash_oauth1_token(oauth_token),
+        "oauth2_token": {
+            "scope": "CONNECT_READ",
+            "jti": "cached-jti",
+            "token_type": "bearer",
+            "access_token": access_token,
+            "refresh_token": "CACHED_FRESH_REFRESH",
+            "expires_in": expires_in,
+            "expires_at": expires_at,
+            "refresh_token_expires_in": 86400,
+            "refresh_token_expires_at": expires_at + 80000,
+        },
+    }
+
+
 def test_token_cache_reads_fresher_cache_without_calling_exchange_or_writing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -303,26 +327,11 @@ def test_token_cache_reads_fresher_cache_without_calling_exchange_or_writing(
     cache_file = cache_dir / "person_1.json"
 
     fresher_expires_at = int(BASE_NOW) + 7200
-    cached_payload = [
-        {
-            "oauth_token": "SAME_O1",
-            "oauth_token_secret": "SAME_S1",
-            "mfa_token": None,
-            "mfa_expiration_timestamp": None,
-            "domain": "garmin.com",
-        },
-        {
-            "scope": "CONNECT_READ",
-            "jti": "cached-jti",
-            "token_type": "bearer",
-            "access_token": "CACHED_FRESH_ACCESS",
-            "refresh_token": "CACHED_FRESH_REFRESH",
-            "expires_in": 7200,
-            "expires_at": fresher_expires_at,
-            "refresh_token_expires_in": 86400,
-            "refresh_token_expires_at": fresher_expires_at + 80000,
-        },
-    ]
+    cached_payload = _make_v2_cache_payload(
+        oauth_token="SAME_O1",
+        access_token="CACHED_FRESH_ACCESS",
+        expires_at=fresher_expires_at,
+    )
     cache_file.write_text(json.dumps(cached_payload), encoding="utf-8")
 
     monkeypatch.setenv("GARMIN_TOKEN_CACHE_DIR", str(cache_dir))
@@ -354,7 +363,9 @@ def test_token_cache_reads_fresher_cache_without_calling_exchange_or_writing(
     )
 
 
-def test_token_cache_writes_only_when_token_refreshed(tmp_path: Path) -> None:
+def test_token_cache_writes_only_when_token_refreshed_and_omits_oauth1_secrets(
+    tmp_path: Path,
+) -> None:
     cache_dir = tmp_path / "garmin_cache"
     cache_file = cache_dir / "person_1.json"
 
@@ -372,14 +383,28 @@ def test_token_cache_writes_only_when_token_refreshed(tmp_path: Path) -> None:
     assert len(valid_session.exchange_calls) == 0
     assert not cache_file.exists()
 
-    # 2) Expiring token -> refresh occurs -> cache file written atomically
+    # 2) Expiring token -> refresh occurs -> v2 cache written atomically without OAuth1 secrets
     expiring_session = _FakeSession(weight_responses=[_json_response({"dailyWeightSummaries": []})])
     expiring_client = GarminClient(
-        _make_tokens_dump(
-            oauth_token="O1_REFRESH",
-            oauth_token_secret="S1_REFRESH",
-            access_token="OLD_EXPIRING",
-            expires_at=int(BASE_NOW) + 10,
+        garmin_auth.dumps_garmin_tokens(
+            {
+                "oauth_token": "O1_REFRESH",
+                "oauth_token_secret": "S1_REFRESH_SECRET",
+                "mfa_token": "MFA_SECRET_TOKEN",
+                "mfa_expiration_timestamp": None,
+                "domain": "garmin.com",
+            },
+            {
+                "scope": "CONNECT_READ",
+                "jti": "old-jti",
+                "token_type": "bearer",
+                "access_token": "OLD_EXPIRING",
+                "refresh_token": "OLD_REFRESH",
+                "expires_in": 3600,
+                "expires_at": int(BASE_NOW) + 10,
+                "refresh_token_expires_in": 86400,
+                "refresh_token_expires_at": int(BASE_NOW) + 86400,
+            },
         ),
         alias="person_1",
         session=expiring_session,  # type: ignore[arg-type]
@@ -390,13 +415,21 @@ def test_token_cache_writes_only_when_token_refreshed(tmp_path: Path) -> None:
     expiring_client.get_existing_weight_timestamps(days=7)
     assert len(expiring_session.exchange_calls) == 1
     assert cache_file.is_file()
-    saved = json.loads(cache_file.read_text(encoding="utf-8"))
-    assert saved[0]["oauth_token"] == "O1_REFRESH"
-    assert saved[1]["access_token"] == "REFRESHED_ACCESS_TOKEN"
-    assert saved[1]["expires_at"] == int(BASE_NOW) + 3600
+    raw_saved_text = cache_file.read_text(encoding="utf-8")
+    assert "O1_REFRESH" not in raw_saved_text
+    assert "S1_REFRESH_SECRET" not in raw_saved_text
+    assert "MFA_SECRET_TOKEN" not in raw_saved_text
+
+    saved = json.loads(raw_saved_text)
+    assert saved["version"] == garmin_auth.TOKEN_CACHE_SCHEMA_VERSION
+    assert saved["oauth1_token_sha256"] == garmin_auth._hash_oauth1_token("O1_REFRESH")
+    assert saved["oauth2_token"]["access_token"] == "REFRESHED_ACCESS_TOKEN"
+    assert saved["oauth2_token"]["expires_at"] == int(BASE_NOW) + 3600
     if os.name == "posix":
         mode = stat.S_IMODE(cache_file.stat().st_mode)
         assert mode == 0o600
+        dir_mode = stat.S_IMODE(cache_dir.stat().st_mode)
+        assert dir_mode == 0o700
 
 
 def test_token_cache_ignores_cache_from_different_oauth_token(tmp_path: Path) -> None:
@@ -404,26 +437,12 @@ def test_token_cache_ignores_cache_from_different_oauth_token(tmp_path: Path) ->
     cache_dir.mkdir()
     cache_file = cache_dir / "person_1.json"
 
-    other_account_cache = [
-        {
-            "oauth_token": "OTHER_ACCOUNT_O1",
-            "oauth_token_secret": "OTHER_S1",
-            "mfa_token": None,
-            "mfa_expiration_timestamp": None,
-            "domain": "garmin.com",
-        },
-        {
-            "scope": "CONNECT_READ",
-            "jti": "other-jti",
-            "token_type": "bearer",
-            "access_token": "OTHER_ACCOUNT_ACCESS",
-            "refresh_token": "OTHER_REFRESH",
-            "expires_in": 9999,
-            "expires_at": int(BASE_NOW) + 9999,
-            "refresh_token_expires_in": 86400,
-            "refresh_token_expires_at": int(BASE_NOW) + 86400,
-        },
-    ]
+    other_account_cache = _make_v2_cache_payload(
+        oauth_token="OTHER_ACCOUNT_O1",
+        access_token="OTHER_ACCOUNT_ACCESS",
+        expires_at=int(BASE_NOW) + 9999,
+        expires_in=9999,
+    )
     cache_file.write_text(json.dumps(other_account_cache), encoding="utf-8")
 
     fake_session = _FakeSession(weight_responses=[_json_response({"dailyWeightSummaries": []})])
@@ -450,8 +469,43 @@ def test_token_cache_ignores_cache_from_different_oauth_token(tmp_path: Path) ->
         "Bearer REFRESHED_ACCESS_TOKEN"
     )
     updated = json.loads(cache_file.read_text(encoding="utf-8"))
-    assert updated[0]["oauth_token"] == "CURRENT_ACCOUNT_O1"
-    assert updated[1]["access_token"] == "REFRESHED_ACCESS_TOKEN"
+    assert updated["version"] == garmin_auth.TOKEN_CACHE_SCHEMA_VERSION
+    assert updated["oauth1_token_sha256"] == garmin_auth._hash_oauth1_token("CURRENT_ACCOUNT_O1")
+    assert updated["oauth2_token"]["access_token"] == "REFRESHED_ACCESS_TOKEN"
+
+
+def test_token_cache_ignores_legacy_list_format_and_overwrites_on_refresh(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    cache_dir = tmp_path / "garmin_cache"
+    cache_dir.mkdir()
+    cache_file = cache_dir / "person_1.json"
+    cache_file.write_text(
+        json.dumps([{"oauth_token": "LEGACY_O1"}, {"access_token": "LEGACY_ACCESS"}]),
+        encoding="utf-8",
+    )
+
+    fake_session = _FakeSession(weight_responses=[_json_response({"dailyWeightSummaries": []})])
+    client = GarminClient(
+        _make_tokens_dump(
+            oauth_token="LEGACY_O1",
+            access_token="EXPIRED_ENV",
+            expires_at=int(BASE_NOW) - 60,
+        ),
+        alias="person_1",
+        session=fake_session,  # type: ignore[arg-type]
+        token_cache_dir=cache_dir,
+        sleep_fn=lambda _: None,
+        time_fn=lambda: BASE_NOW,
+    )
+    client.get_existing_weight_timestamps(days=7)
+
+    assert "Ignoring invalid or legacy Garmin token cache structure" in caplog.text
+    assert len(fake_session.exchange_calls) == 1
+    updated = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert updated["version"] == garmin_auth.TOKEN_CACHE_SCHEMA_VERSION
 
 
 def test_token_cache_ignores_corrupt_json(
@@ -477,6 +531,57 @@ def test_token_cache_ignores_corrupt_json(
     assert fake_session.request_calls[0][2]["headers"]["Authorization"] == (
         "Bearer VALID_ENV_ACCESS"
     )
+
+
+def test_garmin_client_rejects_untrusted_domain_in_token_payload() -> None:
+    import base64
+
+    bad_payload = [
+        {
+            "oauth_token": "O1",
+            "oauth_token_secret": "S1",
+            "domain": "evil.example/path#",
+        },
+        {
+            "access_token": "A2",
+            "expires_at": int(BASE_NOW) + 3600,
+        },
+    ]
+    bad_dump = base64.b64encode(json.dumps(bad_payload).encode("utf-8")).decode("ascii")
+
+    with pytest.raises(garmin_auth.GarminAuthError, match="Unsupported Garmin domain"):
+        garmin_auth.loads_garmin_tokens(bad_dump)
+
+
+def test_garmin_client_401_then_503_refresh_failure_does_not_retry_stale_token() -> None:
+    fake_session = _FakeSession(
+        weight_responses=[
+            _json_response({"error": "unauthorized"}, status_code=401),
+            _json_response({"dailyWeightSummaries": []}),
+        ],
+        exchange_responses=[
+            _json_response({"error": "upstream down"}, status_code=503),
+            _json_response({"error": "upstream down"}, status_code=503),
+            _json_response({"error": "upstream down"}, status_code=503),
+        ],
+    )
+    client = GarminClient(
+        _make_tokens_dump(access_token="STALE_TOKEN", expires_at=int(BASE_NOW) + 3600),
+        alias="person_1",
+        session=fake_session,  # type: ignore[arg-type]
+        token_cache_dir=None,
+        sleep_fn=lambda _: None,
+        time_fn=lambda: BASE_NOW,
+    )
+
+    with pytest.raises(requests.HTTPError) as exc_info:
+        client.get_existing_weight_timestamps(days=7)
+
+    assert exc_info.value.response is not None
+    assert exc_info.value.response.status_code == 503
+    # Exactly 1 API call with the stale token, and 3 attempts on refresh (no nested retry!)
+    assert len(fake_session.request_calls) == 1
+    assert len(fake_session.exchange_calls) == 3
 
 
 def test_sync_dedup_dry_run_and_isolated_clients() -> None:
@@ -690,3 +795,132 @@ def test_sync_isolates_failure_in_one_profile_and_reports_error() -> None:
     assert p2_res.uploaded == 1
     p2_uploads = [c for c in p2_session.request_calls if c[0] == "POST"]
     assert len(p2_uploads) == 1
+
+
+def test_sync_preserves_partial_counts_and_masks_upload_error() -> None:
+    from s400_garmin_sync.security import register_runtime_secret
+
+    ts1 = datetime(2026, 3, 14, 7, 0, 0, tzinfo=UTC)
+    ts2 = datetime(2026, 3, 15, 7, 0, 0, tzinfo=UTC)
+    ts3 = datetime(2026, 3, 16, 7, 0, 0, tzinfo=UTC)
+    measurements = (
+        ScaleMeasurement(timestamp_utc=ts1, member_id="100001", member_name="P1", weight_kg=80.0),
+        ScaleMeasurement(timestamp_utc=ts2, member_id="100001", member_name="P1", weight_kg=79.5),
+        ScaleMeasurement(timestamp_utc=ts3, member_id="100001", member_name="P1", weight_kg=79.2),
+    )
+
+    fake_xiaomi = MagicMock()
+    fake_xiaomi.fetch_data.return_value = XiaomiFetchResult(
+        members=(),
+        measurements=measurements,
+        raw_items=(),
+    )
+
+    leaked_secret = "SYNTH_UPLOAD_ERR_SECRET_42"
+    register_runtime_secret(leaked_secret, emit_ci_mask=False)
+
+    class _PartialFailingUploader:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_existing_weight_timestamps(
+            self,
+            days: int,
+            *,
+            now_utc: datetime | None = None,
+        ) -> list[datetime]:
+            return []
+
+        def upload_fit(self, fit_bytes: bytes) -> bool:
+            self.calls += 1
+            if self.calls == 1:
+                return True
+            raise RuntimeError(f"Upstream rejected with token={leaked_secret}")
+
+    uploader = _PartialFailingUploader()
+    config = AppConfig(
+        xiaomi=XiaomiConfig(user_id="123", pass_token="SYNTH_XIAOMI", region="de", lookback_days=7),
+        profiles=(
+            UserProfile(
+                alias="person_1",
+                xiaomi_member_id="100001",
+                garmin_tokens_env="GARMIN_TOKENS_USER1",
+            ),
+        ),
+    )
+    env = {"GARMIN_TOKENS_USER1": _make_tokens_dump()}
+
+    summary = run_sync(
+        config,
+        dry_run=False,
+        env=env,
+        xiaomi_client=fake_xiaomi,
+        garmin_client_factory=lambda _t, _p: uploader,
+    )
+
+    assert summary.has_errors is True
+    res = summary.results[0]
+    assert res.matched == 3
+    assert res.uploaded == 1
+    assert uploader.calls == 2  # Stopped after failing on #2 (did not attempt #3)
+    assert res.error is not None
+    assert leaked_secret not in res.error
+    assert "***" in res.error
+
+
+def test_sync_continues_past_single_unencodable_measurement() -> None:
+    ts1 = datetime(2026, 3, 14, 7, 0, 0, tzinfo=UTC)
+    ts2 = datetime(2026, 3, 15, 7, 0, 0, tzinfo=UTC)
+    measurements = (
+        # Invalid visceral_fat (300 > uint8 max 254) triggers FIT encoding ValueError
+        ScaleMeasurement(
+            timestamp_utc=ts1,
+            member_id="100001",
+            member_name="P1",
+            weight_kg=80.0,
+            visceral_fat=300,
+        ),
+        ScaleMeasurement(timestamp_utc=ts2, member_id="100001", member_name="P1", weight_kg=79.5),
+    )
+
+    fake_xiaomi = MagicMock()
+    fake_xiaomi.fetch_data.return_value = XiaomiFetchResult(
+        members=(),
+        measurements=measurements,
+        raw_items=(),
+    )
+
+    fake_session = _FakeSession(weight_responses=[_json_response({"dailyWeightSummaries": []})])
+    config = AppConfig(
+        xiaomi=XiaomiConfig(user_id="123", pass_token="SYNTH_XIAOMI", region="de", lookback_days=7),
+        profiles=(
+            UserProfile(
+                alias="person_1",
+                xiaomi_member_id="100001",
+                garmin_tokens_env="GARMIN_TOKENS_USER1",
+            ),
+        ),
+    )
+    env = {"GARMIN_TOKENS_USER1": _make_tokens_dump()}
+
+    summary = run_sync(
+        config,
+        dry_run=False,
+        env=env,
+        xiaomi_client=fake_xiaomi,
+        garmin_client_factory=lambda tokens_dump, profile: GarminClient(
+            tokens_dump,
+            alias=profile.alias,
+            session=fake_session,  # type: ignore[arg-type]
+            token_cache_dir=None,
+            sleep_fn=lambda _: None,
+            time_fn=lambda: BASE_NOW,
+        ),
+    )
+
+    assert summary.has_errors is True
+    res = summary.results[0]
+    assert res.matched == 2
+    assert res.uploaded == 1
+    assert res.error is not None
+    assert "ValueError" in res.error

@@ -1,18 +1,18 @@
 [
   {
-    "alias": "person_1",
+    "alias": "alice",
     "xiaomi_member_id": "1000001",
-    "xiaomi_member_name": "Person One",
-    "weight_min_kg": 65.0,
-    "weight_max_kg": 95.0,
+    "xiaomi_member_name": "Alice",
+    "weight_min_kg": 45.0,
+    "weight_max_kg": 68.0,
     "garmin_tokens_env": "GARMIN_TOKENS_USER1"
   },
   {
-    "alias": "person_2",
+    "alias": "bob",
     "xiaomi_member_id": "1000002",
-    "xiaomi_member_name": "Person Two",
-    "weight_min_kg": 45.0,
-    "weight_max_kg": 64.9,
+    "xiaomi_member_name": "Bob",
+    "weight_min_kg": 68.1,
+    "weight_max_kg": 100.0,
     "garmin_tokens_env": "GARMIN_TOKENS_USER2"
   }
 ]
